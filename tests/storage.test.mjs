@@ -258,4 +258,61 @@ describe("storage", () => {
     ]);
     assert.deepEqual(state.userMeta.B400.suppressedAutoTags, ["著者/蒼井 レン"]);
   });
+
+  it("protects Japanese titles/authors from romanized overwrites, upgrades on Japanese arrival, and persists customTitle", async () => {
+    const storage = createStorage(createMockStorageArea());
+    const romanized = "kagakunoshikouhou (Japanese Edition)";
+
+    // 1. 蔵書同期で日本語タイトル・著者を取得した後に、ノート同期でローマ字版が来ても上書きされないこと
+    await storage.mergeSyncedBooks(
+      [{ asin: "B500", title: "科学の思考法 第2巻", authors: ["佐藤 花子"] }],
+      "library"
+    );
+    await storage.mergeSyncedBooks(
+      [{ asin: "B500", title: romanized, authors: ["Hanako Sato"] }],
+      "notebook"
+    );
+
+    let state = await storage.loadAllState();
+    assert.equal(state.books.B500.title, "科学の思考法 第2巻");
+    assert.deepEqual(state.books.B500.authors, ["佐藤 花子"]);
+    assert.equal(state.books.B500.autoSeries, "科学の思考法");
+    assert.equal(state.books.B500.volume, 2);
+
+    // 2. 先にローマ字タイトルで保存されていた場合、日本語補完(source: null)でタイトルとシリーズ情報が更新され syncLog は壊れないこと
+    await storage.mergeSyncedBooks(
+      [{ asin: "B501", title: romanized, authors: ["Taro Yamada"] }],
+      "notebook"
+    );
+    const beforeLog = (await storage.loadAllState()).syncLog;
+    await storage.mergeSyncedBooks(
+      [{ asin: "B501", title: "実践サンプル入門 (3)", authors: ["山田 太郎"] }],
+      null
+    );
+
+    state = await storage.loadAllState();
+    assert.equal(state.books.B501.title, "実践サンプル入門 (3)");
+    assert.deepEqual(state.books.B501.authors, ["山田 太郎"]);
+    assert.equal(state.books.B501.autoSeries, "実践サンプル入門");
+    assert.equal(state.books.B501.volume, 3);
+    assert.deepEqual(state.syncLog, beforeLog);
+
+    // 3. customTitle 単体での保存・バックアップ復元(restore_all / merge_meta)ができること
+    await storage.updateBookMeta("B501", { customTitle: "手動設定タイトル" });
+    state = await storage.loadAllState();
+    assert.equal(state.userMeta.B501.customTitle, "手動設定タイトル");
+
+    const backup = await storage.exportBackup({ includeLibraryData: true });
+    await storage.clearAllData();
+    await storage.importBackup(backup, { mode: "restore_all" });
+    state = await storage.loadAllState();
+    assert.equal(state.userMeta.B501.customTitle, "手動設定タイトル");
+
+    await storage.importBackup(
+      { userMeta: { B501: { customTitle: "マージ後タイトル" } } },
+      { mode: "merge_meta" }
+    );
+    state = await storage.loadAllState();
+    assert.equal(state.userMeta.B501.customTitle, "マージ後タイトル");
+  });
 });

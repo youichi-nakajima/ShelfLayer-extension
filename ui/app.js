@@ -10,10 +10,15 @@ import {
 } from "../lib/hierarchy.js";
 import {
   getEffectiveSeriesName,
+  getEffectiveTitle,
   getEffectiveVolume,
   groupBooksBySeries,
   parseManualVolumeInput,
 } from "../lib/series.js";
+import {
+  needsJapaneseTitleResolution,
+  resolveJapaneseMetadataFromAmazon,
+} from "../lib/title-resolver.js";
 import {
   bulkAddTag,
   bulkRenameSeriesPrefix,
@@ -60,12 +65,14 @@ const state = {
   syncing: false,
   syncTabId: null,
   syncSource: null,
+  syncAbortController: null,
 };
 
 const els = {
   syncSummaryText: document.getElementById("syncSummaryText"),
   syncNotebookBtn: document.getElementById("syncNotebookBtn"),
   syncLibraryBtn: document.getElementById("syncLibraryBtn"),
+  resolveTitlesBtn: document.getElementById("resolveTitlesBtn"),
   exportJsonBtn: document.getElementById("exportJsonBtn"),
   importJsonBtn: document.getElementById("importJsonBtn"),
   importFileInput: document.getElementById("importFileInput"),
@@ -122,6 +129,8 @@ const els = {
   seriesEditDialog: document.getElementById("seriesEditDialog"),
   seriesEditForm: document.getElementById("seriesEditForm"),
   seriesEditBookName: document.getElementById("seriesEditBookName"),
+  seriesEditTitleField: document.getElementById("seriesEditTitleField"),
+  seriesEditTitleHint: document.getElementById("seriesEditTitleHint"),
   seriesEditSeriesField: document.getElementById("seriesEditSeriesField"),
   seriesEditSuggestions: document.getElementById("seriesEditSuggestions"),
   seriesEditVolumeField: document.getElementById("seriesEditVolumeField"),
@@ -221,7 +230,12 @@ function openInputDialog({
 
 function openSeriesEditDialog(book, meta) {
   return new Promise((resolve) => {
-    els.seriesEditBookName.textContent = book.title || book.asin;
+    const syncedTitle = (book.title || book.asin || "").trim();
+    const displayTitle = getEffectiveTitle(book, meta);
+
+    els.seriesEditBookName.textContent = displayTitle;
+    els.seriesEditTitleField.value = meta?.customTitle || book.title || "";
+    els.seriesEditTitleHint.textContent = `同期タイトル: ${syncedTitle}`;
     els.seriesEditSeriesField.value = meta?.customSeries || book.autoSeries || "";
 
     const manualVolValue =
@@ -248,11 +262,14 @@ function openSeriesEditDialog(book, meta) {
 
     const onSubmit = (e) => {
       e.preventDefault();
+      const rawTitle = els.seriesEditTitleField.value.trim();
+      const customTitle = rawTitle && rawTitle !== (book.title || "").trim() ? rawTitle : null;
       const seriesNormalized = normalizeHierarchyPath(els.seriesEditSeriesField.value);
       const parsedVol = parseManualVolumeInput(els.seriesEditVolumeField.value);
       cleanup();
       els.seriesEditDialog.close();
       resolve({
+        customTitle,
         customSeries: seriesNormalized || null,
         customVolume: parsedVol.volume,
         customVolumeLabel: parsedVol.volumeLabel,
@@ -263,6 +280,7 @@ function openSeriesEditDialog(book, meta) {
       cleanup();
       els.seriesEditDialog.close();
       resolve({
+        customTitle: null,
         customSeries: null,
         customVolume: null,
         customVolumeLabel: null,
@@ -281,8 +299,11 @@ function openSeriesEditDialog(book, meta) {
     els.seriesEditDialog.addEventListener("cancel", onCancel);
 
     els.seriesEditDialog.showModal();
-    els.seriesEditSeriesField.focus();
-    els.seriesEditSeriesField.select();
+    const focusTarget = needsJapaneseTitleResolution(book)
+      ? els.seriesEditTitleField
+      : els.seriesEditSeriesField;
+    focusTarget.focus();
+    focusTarget.select();
   });
 }
 
@@ -353,7 +374,8 @@ function renderAll() {
 }
 
 function renderHeaderStats() {
-  const booksCount = getAllBooksArray().length;
+  const allBooks = getAllBooksArray();
+  const booksCount = allBooks.length;
   const highlightsCount = getTotalHighlightCount();
   els.bookCountPill.textContent = String(booksCount);
   els.highlightCountPill.textContent = String(highlightsCount);
@@ -361,6 +383,13 @@ function renderHeaderStats() {
   const nb = formatDateTime(state.syncLog.lastNotebookSyncAt);
   const lib = formatDateTime(state.syncLog.lastLibrarySyncAt);
   els.syncSummaryText.textContent = `書籍 ${booksCount} 冊 / ハイライト ${highlightsCount} 件（ノート: ${nb} / 蔵書: ${lib}）`;
+
+  const unresolvedCount = allBooks.filter(
+    (b) => !state.userMeta[b.asin]?.customTitle && needsJapaneseTitleResolution(b)
+  ).length;
+  els.resolveTitlesBtn.classList.toggle("hidden", unresolvedCount === 0);
+  els.resolveTitlesBtn.textContent = `日本語タイトル補完 (${unresolvedCount})`;
+  els.resolveTitlesBtn.disabled = state.syncing;
 
   els.syncNotebookBtn.disabled = state.syncing;
   els.syncLibraryBtn.disabled = state.syncing;
@@ -600,7 +629,7 @@ function renderSidebarTags() {
   });
 }
 
-function createBookCoverElement(book) {
+function createBookCoverElement(book, displayTitle = book.title) {
   if (book.coverUrl) {
     const img = document.createElement("img");
     img.className = "book-cover";
@@ -608,12 +637,12 @@ function createBookCoverElement(book) {
     img.alt = "";
     img.loading = "lazy";
     img.addEventListener("error", () => {
-      const placeholder = createPlaceholderCover(book.title);
+      const placeholder = createPlaceholderCover(displayTitle);
       img.replaceWith(placeholder);
     });
     return img;
   }
-  return createPlaceholderCover(book.title);
+  return createPlaceholderCover(displayTitle);
 }
 
 function createPlaceholderCover(title) {
@@ -626,6 +655,7 @@ function createPlaceholderCover(title) {
 function createBookCard(book) {
   const meta = state.userMeta[book.asin] || { tags: [], customSeries: null };
   const highlightList = state.highlights[book.asin] || [];
+  const displayTitle = getEffectiveTitle(book, meta);
 
   const card = document.createElement("article");
   card.className = `book-card${state.selectedAsins.has(book.asin) ? " selected" : ""}`;
@@ -641,7 +671,7 @@ function createBookCard(book) {
   const checkbox = document.createElement("input");
   checkbox.type = "checkbox";
   checkbox.checked = state.selectedAsins.has(book.asin);
-  checkbox.setAttribute("aria-label", `${book.title} を選択`);
+  checkbox.setAttribute("aria-label", `${displayTitle} を選択`);
   checkbox.addEventListener("change", () => {
     if (checkbox.checked) {
       state.selectedAsins.add(book.asin);
@@ -652,7 +682,7 @@ function createBookCard(book) {
     updateBulkBar();
   });
 
-  coverCol.append(createBookCoverElement(book), checkbox);
+  coverCol.append(createBookCoverElement(book, displayTitle), checkbox);
 
   const body = document.createElement("div");
   body.className = "book-body";
@@ -662,7 +692,10 @@ function createBookCard(book) {
 
   const titleEl = document.createElement("h3");
   titleEl.className = "book-title";
-  titleEl.textContent = book.title;
+  titleEl.textContent = displayTitle;
+  if (meta.customTitle) {
+    titleEl.title = `同期タイトル: ${book.title || book.asin}`;
+  }
   topRow.appendChild(titleEl);
 
   const effectiveVol = getEffectiveVolume(book, meta);
@@ -694,7 +727,7 @@ function createBookCard(book) {
 
       const input = await openInputDialog({
         title: "タグを編集",
-        description: `「${book.title}」のタグを編集します（/ で階層指定可。空欄で決定すると削除）`,
+        description: `「${displayTitle}」のタグを編集します（/ で階層指定可。空欄で決定すると削除）`,
         defaultValue: tag,
         placeholder: "タグ名",
         suggestions: collectTagSuggestions(),
@@ -753,7 +786,7 @@ function createBookCard(book) {
   addTagBtn.addEventListener("click", async () => {
     const input = await openInputDialog({
       title: "タグを追加",
-      description: `「${book.title}」に追加するタグを入力（/ で階層指定、カンマ区切りで複数可）`,
+      description: `「${displayTitle}」に追加するタグを入力（/ で階層指定、カンマ区切りで複数可）`,
       placeholder: "例: 技術/設計, 読書状態/再読したい",
       suggestions: collectTagSuggestions(),
     });
@@ -786,7 +819,9 @@ function createBookCard(book) {
   seriesBtn.type = "button";
   seriesBtn.className = "btn btn-small btn-ghost";
   seriesBtn.textContent =
-    meta.customSeries || effectiveVol.isCustomVolume ? "シリーズ・巻数変更" : "シリーズ・巻数指定";
+    meta.customTitle || meta.customSeries || effectiveVol.isCustomVolume
+      ? "タイトル・シリーズ変更"
+      : "タイトル・シリーズ編集";
   seriesBtn.addEventListener("click", async () => {
     const result = await openSeriesEditDialog(book, meta);
     if (!result) return;
@@ -1056,6 +1091,7 @@ function renderShelfView() {
     if (query) {
       const meta = state.userMeta[book.asin];
       const hay = [
+        getEffectiveTitle(book, meta),
         book.title,
         ...(book.authors || []),
         book.autoSeries || "",
@@ -1155,12 +1191,18 @@ function populateHighlightBookOptions() {
 
   const booksWithHighlights = getAllBooksArray()
     .filter((b) => (state.highlights[b.asin]?.length || 0) > 0)
-    .sort((a, b) => a.title.localeCompare(b.title, "ja"));
+    .sort((a, b) =>
+      getEffectiveTitle(a, state.userMeta[a.asin]).localeCompare(
+        getEffectiveTitle(b, state.userMeta[b.asin]),
+        "ja"
+      )
+    );
 
   for (const book of booksWithHighlights) {
     const opt = document.createElement("option");
     opt.value = book.asin;
-    opt.textContent = `${book.title} (${state.highlights[book.asin].length})`;
+    const displayTitle = getEffectiveTitle(book, state.userMeta[book.asin]);
+    opt.textContent = `${displayTitle} (${state.highlights[book.asin].length})`;
     select.appendChild(opt);
   }
 
@@ -1184,7 +1226,15 @@ function getFilteredHighlights() {
     for (const item of items) {
       if (state.highlightColor && item.color !== state.highlightColor) continue;
       if (query) {
-        const hay = [item.text, item.note, book.title, ...(book.authors || []), ...(meta.tags || [])]
+        const displayTitle = getEffectiveTitle(book, meta);
+        const hay = [
+          item.text,
+          item.note,
+          displayTitle,
+          book.title,
+          ...(book.authors || []),
+          ...(meta.tags || []),
+        ]
           .join(" ")
           .toLowerCase();
         if (!hay.includes(query)) continue;
@@ -1196,12 +1246,12 @@ function getFilteredHighlights() {
   return rows;
 }
 
-function formatHighlightMarkdown(item, book) {
+function formatHighlightMarkdown(item, book, meta = state.userMeta[book.asin]) {
   const lines = [`> ${item.text || "(本文なし)"}`];
   if (item.note) {
     lines.push(`- メモ: ${item.note}`);
   }
-  const metaParts = [book.title];
+  const metaParts = [getEffectiveTitle(book, meta)];
   if (item.location) metaParts.push(item.location);
   lines.push(`- 出典: ${metaParts.join(" / ")}`);
   return lines.join("\n");
@@ -1211,14 +1261,14 @@ function formatGroupedMarkdown(rows) {
   const byBook = new Map();
   for (const row of rows) {
     if (!byBook.has(row.book.asin)) {
-      byBook.set(row.book.asin, { book: row.book, items: [] });
+      byBook.set(row.book.asin, { book: row.book, meta: row.meta, items: [] });
     }
     byBook.get(row.book.asin).items.push(row.item);
   }
 
   const sections = [];
-  for (const { book, items } of byBook.values()) {
-    const lines = [`## ${book.title}`];
+  for (const { book, meta, items } of byBook.values()) {
+    const lines = [`## ${getEffectiveTitle(book, meta)}`];
     if (book.authors?.length) {
       lines.push(`著者: ${book.authors.join(", ")}`);
     }
@@ -1292,7 +1342,7 @@ function renderHighlightsView() {
     sourceDiv.className = "highlight-source";
 
     const bookNameSpan = document.createElement("strong");
-    bookNameSpan.textContent = book.title;
+    bookNameSpan.textContent = getEffectiveTitle(book, meta);
     sourceDiv.appendChild(bookNameSpan);
 
     if (item.location) {
@@ -1313,7 +1363,7 @@ function renderHighlightsView() {
     copyBtn.className = "btn btn-small btn-ghost";
     copyBtn.textContent = "Markdown コピー";
     copyBtn.addEventListener("click", async () => {
-      await navigator.clipboard.writeText(formatHighlightMarkdown(item, book));
+      await navigator.clipboard.writeText(formatHighlightMarkdown(item, book, meta));
       showToast("ハイライトを Markdown 形式でコピーしました");
     });
 
@@ -1330,14 +1380,20 @@ function setSyncUiState(active, { source = null, message = "", current = 0, tota
   if (!active) {
     state.syncTabId = null;
     state.syncSource = null;
+    state.syncAbortController = null;
   } else if (source) {
     state.syncSource = source;
   }
 
   els.syncBanner.classList.toggle("hidden", !active);
   if (active) {
-    els.syncSourceLabel.textContent =
-      state.syncSource === "library" ? "蔵書同期" : "ハイライト同期";
+    const sourceLabel =
+      state.syncSource === "library"
+        ? "蔵書同期"
+        : state.syncSource === "resolve"
+          ? "日本語補完"
+          : "ハイライト同期";
+    els.syncSourceLabel.textContent = sourceLabel;
     els.syncProgressMessage.textContent = message;
     if (typeof total === "number" && total > 0) {
       els.syncProgressBar.max = total;
@@ -1434,6 +1490,86 @@ async function ensureCollectorReady(tabId, source) {
   }
 }
 
+async function runJapaneseTitleResolution(targetBooks, { standalone = false } = {}) {
+  if (!Array.isArray(targetBooks) || targetBooks.length === 0) {
+    if (standalone) {
+      showToast("補完対象の書籍はありません");
+    }
+    return { resolvedBooks: [], attempted: 0, resolvedCount: 0, failedCount: 0, blocked: false, aborted: false };
+  }
+
+  const controller = new AbortController();
+  state.syncAbortController = controller;
+
+  if (standalone) {
+    setSyncUiState(true, {
+      source: "resolve",
+      message: "Amazon.co.jp から日本語タイトルを確認中...",
+      current: 0,
+      total: targetBooks.length,
+    });
+  }
+
+  let result = {
+    resolvedBooks: [],
+    attempted: 0,
+    resolvedCount: 0,
+    failedCount: 0,
+    blocked: false,
+    aborted: false,
+  };
+
+  try {
+    result = await resolveJapaneseMetadataFromAmazon(targetBooks, {
+      signal: controller.signal,
+      onProgress: ({ current, total, title }) => {
+        if (!state.syncing) return;
+        setSyncUiState(true, {
+          source: standalone ? "resolve" : state.syncSource,
+          message: `日本語タイトル補完中: ${current} / ${total} 冊目 (${title || ""})`,
+          current,
+          total,
+        });
+      },
+    });
+
+    if (result.resolvedBooks.length > 0) {
+      await mergeSyncedBooks(result.resolvedBooks, null);
+    }
+
+    if (standalone) {
+      await refreshStateAndRender();
+      if (!result.aborted) {
+        if (result.resolvedCount > 0 && result.blocked) {
+          showToast(
+            `${result.resolvedCount} 冊の日本語タイトルを補完しました（アクセス制限のため途中で中断しました）`,
+            true
+          );
+        } else if (result.resolvedCount > 0) {
+          showToast(`${result.resolvedCount} 冊の日本語タイトルを補完しました`);
+        } else if (result.blocked) {
+          showToast("Amazon.co.jp 側でアクセス制限が検出されたため中断しました（手動編集も可能です）", true);
+        } else {
+          showToast("日本語タイトルを自動取得できませんでした（「タイトル・シリーズ編集」から手動変更できます）");
+        }
+      }
+    }
+  } catch (err) {
+    if (standalone) {
+      showToast(`日本語タイトル補完中にエラーが発生しました: ${err?.message || err}`, true);
+    }
+  } finally {
+    if (state.syncAbortController === controller) {
+      state.syncAbortController = null;
+    }
+    if (standalone) {
+      setSyncUiState(false);
+    }
+  }
+
+  return result;
+}
+
 async function startSync(source) {
   if (state.syncing) return;
 
@@ -1485,17 +1621,41 @@ chrome.runtime.onMessage.addListener((msg) => {
   if (msg.type === "SYNC_COMPLETE" && state.syncing) {
     (async () => {
       try {
-        await mergeSyncedBooks(msg.books || [], msg.source);
+        const merged = await mergeSyncedBooks(msg.books || [], msg.source);
         if (msg.highlightsByAsin) {
           await mergeSyncedHighlights(msg.highlightsByAsin);
         }
+
+        const syncedAsins = new Set(
+          (msg.books || []).map((b) => (typeof b?.asin === "string" ? b.asin.trim() : "")).filter(Boolean)
+        );
+        const resolutionTargets = Array.from(syncedAsins)
+          .map((asin) => merged.books[asin])
+          .filter(
+            (book) =>
+              book &&
+              !merged.userMeta[book.asin]?.customTitle &&
+              needsJapaneseTitleResolution(book)
+          );
+
+        let resolveResult = null;
+        if (resolutionTargets.length > 0 && state.syncing) {
+          resolveResult = await runJapaneseTitleResolution(resolutionTargets, { standalone: false });
+        }
+
         await refreshStateAndRender();
 
         const stats = msg.stats || {};
-        const summary =
+        let summary =
           msg.source === "notebook"
             ? `ハイライト同期完了（全 ${stats.totalBooks ?? 0} 冊 / 取得 ${stats.fetchedBooks ?? 0} / スキップ ${stats.skippedBooks ?? 0}）`
             : `蔵書同期完了（${stats.totalBooks ?? 0} 冊）`;
+        if (resolveResult?.resolvedCount > 0) {
+          summary += ` / 日本語補完 ${resolveResult.resolvedCount} 冊`;
+        }
+        if (resolveResult?.blocked) {
+          summary += "（一部のタイトル補完はアクセス制限によりスキップ）";
+        }
         showToast(summary);
       } catch (err) {
         showToast(`保存エラー: ${err?.message || err}`, true);
@@ -1534,8 +1694,16 @@ async function handleSeedDemo() {
 function bindEvents() {
   els.syncNotebookBtn.addEventListener("click", () => startSync("notebook"));
   els.syncLibraryBtn.addEventListener("click", () => startSync("library"));
+  els.resolveTitlesBtn.addEventListener("click", () => {
+    if (state.syncing) return;
+    const targets = getAllBooksArray().filter(
+      (b) => !state.userMeta[b.asin]?.customTitle && needsJapaneseTitleResolution(b)
+    );
+    runJapaneseTitleResolution(targets, { standalone: true });
+  });
 
   els.cancelSyncBtn.addEventListener("click", () => {
+    state.syncAbortController?.abort();
     if (typeof state.syncTabId === "number") {
       chrome.tabs.sendMessage(state.syncTabId, { type: "CANCEL_SYNC" }).catch(() => {});
     }

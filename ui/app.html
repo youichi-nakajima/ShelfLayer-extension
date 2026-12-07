@@ -20,6 +20,7 @@
     <div class="topbar-actions">
       <button type="button" class="btn btn-primary" id="syncNotebookBtn">ハイライト同期</button>
       <button type="button" class="btn btn-secondary" id="syncLibraryBtn">蔵書同期</button>
+      <button type="button" class="btn btn-secondary hidden" id="resolveTitlesBtn">日本語タイトル補完</button>
       <div class="divider-v" aria-hidden="true"></div>
       <button type="button" class="btn btn-ghost" id="exportJsonBtn">JSON書き出し</button>
       <button type="button" class="btn btn-ghost" id="importJsonBtn">JSON読み込み</button>
@@ -177,11 +178,22 @@
     </form>
   </dialog>
 
-  <!-- シリーズ＆巻数編集ダイアログ -->
+  <!-- 書籍情報＆シリーズ編集ダイアログ -->
   <dialog id="seriesEditDialog" class="modal-dialog">
     <form method="dialog" class="modal-form" id="seriesEditForm">
-      <h3 class="modal-title" id="seriesEditTitle">シリーズ・巻数を編集</h3>
+      <h3 class="modal-title" id="seriesEditTitle">書籍情報・シリーズを編集</h3>
       <p class="modal-desc" id="seriesEditBookName"></p>
+      <div class="modal-field-group">
+        <label class="modal-label" for="seriesEditTitleField">表示タイトル（任意）</label>
+        <input
+          type="text"
+          id="seriesEditTitleField"
+          class="input modal-input"
+          placeholder="空欄で同期タイトルを使用"
+          autocomplete="off"
+        />
+        <p class="modal-hint" id="seriesEditTitleHint"></p>
+      </div>
       <div class="modal-field-group">
         <label class="modal-label" for="seriesEditSeriesField">シリーズ名（/ で階層指定可）</label>
         <input

@@ -2,6 +2,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
   getEffectiveSeriesName,
+  getEffectiveTitle,
   getEffectiveVolume,
   groupBooksBySeries,
   makeSeriesKey,
@@ -160,6 +161,46 @@ describe("parseManualVolumeInput & getEffectiveVolume", () => {
     assert.deepEqual(
       getEffectiveVolume(book, { customVolume: 5, customVolumeLabel: "第5巻" }),
       { volume: 5, volumeLabel: "第5巻", isCustomVolume: true }
+    );
+  });
+});
+
+describe("customTitle overrides in series helpers", () => {
+  it("resolves effective title, series, volume, and sort order from customTitle", () => {
+    const bookA = {
+      asin: "B10",
+      title: "romanized title a (Japanese Edition)",
+      autoSeries: "romanized title a (Japanese Edition)",
+      volume: null,
+      volumeLabel: null,
+    };
+    const bookB = {
+      asin: "B11",
+      title: "romanized title b (Japanese Edition)",
+      autoSeries: "romanized title b (Japanese Edition)",
+      volume: null,
+      volumeLabel: null,
+    };
+
+    const userMeta = {
+      B10: { customTitle: "あいうえおシリーズ (2)" },
+      B11: { customTitle: "あいうえおシリーズ (1)" },
+    };
+
+    assert.equal(getEffectiveTitle(bookA, userMeta.B10), "あいうえおシリーズ (2)");
+    assert.equal(getEffectiveSeriesName(bookA, userMeta.B10), "あいうえおシリーズ");
+    assert.deepEqual(getEffectiveVolume(bookA, userMeta.B10), {
+      volume: 2,
+      volumeLabel: "2巻",
+      isCustomVolume: false,
+    });
+
+    const groups = groupBooksBySeries([bookA, bookB], userMeta, {});
+    assert.equal(groups.length, 1);
+    assert.equal(groups[0].name, "あいうえおシリーズ");
+    assert.deepEqual(
+      groups[0].books.map((b) => b.asin),
+      ["B11", "B10"]
     );
   });
 });

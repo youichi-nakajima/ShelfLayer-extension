@@ -888,6 +888,7 @@ body {
   margin: 0;
   font-size: 13px;
   color: var(--text-muted);
+  overflow-wrap: anywhere;
 }
 
 .modal-input {
@@ -910,6 +911,7 @@ body {
   margin: 0;
   font-size: 11px;
   color: var(--text-muted);
+  overflow-wrap: anywhere;
 }
 
 .modal-actions {
