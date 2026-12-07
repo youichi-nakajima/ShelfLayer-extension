@@ -1,0 +1,1717 @@
+import { buildKindleReaderUrl } from "../lib/kindle-links.js";
+import {
+  buildAuthorTags,
+  buildHierarchyTree,
+  buildSeriesFolderTree,
+  matchesHierarchyPrefix,
+  normalizeHierarchyPath,
+  renameHierarchyPrefix,
+  splitHierarchyPath,
+} from "../lib/hierarchy.js";
+import {
+  getEffectiveSeriesName,
+  getEffectiveVolume,
+  groupBooksBySeries,
+  parseManualVolumeInput,
+} from "../lib/series.js";
+import {
+  bulkAddTag,
+  bulkRenameSeriesPrefix,
+  bulkRenameTagPrefix,
+  bulkSetCustomSeries,
+  clearAllData,
+  exportBackup,
+  importBackup,
+  loadAllState,
+  mergeSyncedBooks,
+  mergeSyncedHighlights,
+  seedDemoData,
+  syncAuthorTagsForAllBooks,
+  updateBookMeta,
+} from "../lib/storage.js";
+
+const KINDLE_NOTEBOOK_URL = "https://read.amazon.co.jp/notebook";
+const KINDLE_LIBRARY_URL = "https://read.amazon.co.jp/kindle-library";
+
+const state = {
+  books: {},
+  highlights: {},
+  userMeta: {},
+  syncLog: { lastNotebookSyncAt: null, lastLibrarySyncAt: null },
+
+  activeView: "shelf",
+  selectedSeriesPrefix: null,
+  selectedTags: new Set(),
+  untaggedOnly: false,
+  onlySeries: false,
+  onlyWithHighlights: false,
+
+  shelfSearch: "",
+  shelfSort: "seriesName",
+  collapsedSeries: new Set(),
+  collapsedSeriesFolders: new Set(),
+  collapsedTreeNodes: new Set(),
+  selectedAsins: new Set(),
+
+  highlightSearch: "",
+  highlightBookAsin: "",
+  highlightColor: "",
+
+  syncing: false,
+  syncTabId: null,
+  syncSource: null,
+};
+
+const els = {
+  syncSummaryText: document.getElementById("syncSummaryText"),
+  syncNotebookBtn: document.getElementById("syncNotebookBtn"),
+  syncLibraryBtn: document.getElementById("syncLibraryBtn"),
+  exportJsonBtn: document.getElementById("exportJsonBtn"),
+  importJsonBtn: document.getElementById("importJsonBtn"),
+  importFileInput: document.getElementById("importFileInput"),
+  seedDemoBtn: document.getElementById("seedDemoBtn"),
+  clearAllBtn: document.getElementById("clearAllBtn"),
+
+  syncBanner: document.getElementById("syncBanner"),
+  syncSourceLabel: document.getElementById("syncSourceLabel"),
+  syncProgressMessage: document.getElementById("syncProgressMessage"),
+  syncProgressBar: document.getElementById("syncProgressBar"),
+  cancelSyncBtn: document.getElementById("cancelSyncBtn"),
+  toast: document.getElementById("toast"),
+
+  navShelfBtn: document.getElementById("navShelfBtn"),
+  navHighlightsBtn: document.getElementById("navHighlightsBtn"),
+  bookCountPill: document.getElementById("bookCountPill"),
+  highlightCountPill: document.getElementById("highlightCountPill"),
+  clearSeriesFilterBtn: document.getElementById("clearSeriesFilterBtn"),
+  seriesTreeList: document.getElementById("seriesTreeList"),
+  clearTagFilterBtn: document.getElementById("clearTagFilterBtn"),
+  tagFilterList: document.getElementById("tagFilterList"),
+  shelfOptionsSection: document.getElementById("shelfOptionsSection"),
+  onlySeriesCheck: document.getElementById("onlySeriesCheck"),
+  onlyWithHighlightsCheck: document.getElementById("onlyWithHighlightsCheck"),
+
+  shelfView: document.getElementById("shelfView"),
+  shelfSearchInput: document.getElementById("shelfSearchInput"),
+  shelfSortSelect: document.getElementById("shelfSortSelect"),
+  expandAllBtn: document.getElementById("expandAllBtn"),
+  collapseAllBtn: document.getElementById("collapseAllBtn"),
+  bulkBar: document.getElementById("bulkBar"),
+  bulkSelectedCount: document.getElementById("bulkSelectedCount"),
+  bulkMergeSeriesBtn: document.getElementById("bulkMergeSeriesBtn"),
+  bulkAddTagBtn: document.getElementById("bulkAddTagBtn"),
+  bulkClearBtn: document.getElementById("bulkClearBtn"),
+  shelfListContainer: document.getElementById("shelfListContainer"),
+
+  highlightsView: document.getElementById("highlightsView"),
+  highlightSearchInput: document.getElementById("highlightSearchInput"),
+  highlightBookSelect: document.getElementById("highlightBookSelect"),
+  highlightColorSelect: document.getElementById("highlightColorSelect"),
+  copyAllMdBtn: document.getElementById("copyAllMdBtn"),
+  highlightsMetaInfo: document.getElementById("highlightsMetaInfo"),
+  highlightsListContainer: document.getElementById("highlightsListContainer"),
+
+  inputDialog: document.getElementById("inputDialog"),
+  inputDialogForm: document.getElementById("inputDialogForm"),
+  inputDialogTitle: document.getElementById("inputDialogTitle"),
+  inputDialogDesc: document.getElementById("inputDialogDesc"),
+  inputDialogField: document.getElementById("inputDialogField"),
+  inputDialogSuggestions: document.getElementById("inputDialogSuggestions"),
+  inputDialogCancel: document.getElementById("inputDialogCancel"),
+
+  seriesEditDialog: document.getElementById("seriesEditDialog"),
+  seriesEditForm: document.getElementById("seriesEditForm"),
+  seriesEditBookName: document.getElementById("seriesEditBookName"),
+  seriesEditSeriesField: document.getElementById("seriesEditSeriesField"),
+  seriesEditSuggestions: document.getElementById("seriesEditSuggestions"),
+  seriesEditVolumeField: document.getElementById("seriesEditVolumeField"),
+  seriesEditVolumeHint: document.getElementById("seriesEditVolumeHint"),
+  seriesEditResetBtn: document.getElementById("seriesEditResetBtn"),
+  seriesEditCancelBtn: document.getElementById("seriesEditCancelBtn"),
+};
+
+let toastTimer = null;
+
+function showToast(message, isError = false) {
+  els.toast.textContent = message;
+  els.toast.classList.toggle("error", isError);
+  els.toast.classList.remove("hidden");
+  if (toastTimer) clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => {
+    els.toast.classList.add("hidden");
+  }, 4000);
+}
+
+function collectTagSuggestions() {
+  const set = new Set();
+  for (const meta of Object.values(state.userMeta)) {
+    for (const tag of meta?.tags || []) {
+      const segs = splitHierarchyPath(tag);
+      for (let i = 1; i <= segs.length; i += 1) {
+        const prefix = segs.slice(0, i).join("/");
+        set.add(i < segs.length ? `${prefix}/` : prefix);
+      }
+    }
+  }
+  return Array.from(set).sort((a, b) => a.localeCompare(b, "ja"));
+}
+
+function collectSeriesSuggestions() {
+  const set = new Set();
+  for (const book of getAllBooksArray()) {
+    const effective = getEffectiveSeriesName(book, state.userMeta[book.asin]);
+    const segs = splitHierarchyPath(effective);
+    for (let i = 1; i <= segs.length; i += 1) {
+      const prefix = segs.slice(0, i).join("/");
+      set.add(i < segs.length ? `${prefix}/` : prefix);
+    }
+  }
+  return Array.from(set).sort((a, b) => a.localeCompare(b, "ja"));
+}
+
+function openInputDialog({
+  title,
+  description = "",
+  defaultValue = "",
+  placeholder = "",
+  suggestions = [],
+}) {
+  return new Promise((resolve) => {
+    els.inputDialogTitle.textContent = title;
+    els.inputDialogDesc.textContent = description;
+    els.inputDialogField.value = defaultValue;
+    els.inputDialogField.placeholder = placeholder;
+
+    els.inputDialogSuggestions.replaceChildren();
+    for (const item of suggestions) {
+      const opt = document.createElement("option");
+      opt.value = item;
+      els.inputDialogSuggestions.appendChild(opt);
+    }
+
+    const cleanup = () => {
+      els.inputDialogForm.removeEventListener("submit", onSubmit);
+      els.inputDialogCancel.removeEventListener("click", onCancel);
+      els.inputDialog.removeEventListener("cancel", onCancel);
+    };
+
+    const onSubmit = (e) => {
+      e.preventDefault();
+      const val = els.inputDialogField.value;
+      cleanup();
+      els.inputDialog.close();
+      resolve(val);
+    };
+
+    const onCancel = () => {
+      cleanup();
+      els.inputDialog.close();
+      resolve(null);
+    };
+
+    els.inputDialogForm.addEventListener("submit", onSubmit);
+    els.inputDialogCancel.addEventListener("click", onCancel);
+    els.inputDialog.addEventListener("cancel", onCancel);
+
+    els.inputDialog.showModal();
+    els.inputDialogField.focus();
+    els.inputDialogField.select();
+  });
+}
+
+function openSeriesEditDialog(book, meta) {
+  return new Promise((resolve) => {
+    els.seriesEditBookName.textContent = book.title || book.asin;
+    els.seriesEditSeriesField.value = meta?.customSeries || book.autoSeries || "";
+
+    const manualVolValue =
+      meta?.customVolumeLabel ||
+      (typeof meta?.customVolume === "number" ? String(meta.customVolume) : "");
+    els.seriesEditVolumeField.value = manualVolValue;
+    els.seriesEditVolumeHint.textContent = book.volumeLabel
+      ? `自動判定の巻数: ${book.volumeLabel}`
+      : "自動判定の巻数: なし";
+
+    els.seriesEditSuggestions.replaceChildren();
+    for (const item of collectSeriesSuggestions()) {
+      const opt = document.createElement("option");
+      opt.value = item;
+      els.seriesEditSuggestions.appendChild(opt);
+    }
+
+    const cleanup = () => {
+      els.seriesEditForm.removeEventListener("submit", onSubmit);
+      els.seriesEditResetBtn.removeEventListener("click", onReset);
+      els.seriesEditCancelBtn.removeEventListener("click", onCancel);
+      els.seriesEditDialog.removeEventListener("cancel", onCancel);
+    };
+
+    const onSubmit = (e) => {
+      e.preventDefault();
+      const seriesNormalized = normalizeHierarchyPath(els.seriesEditSeriesField.value);
+      const parsedVol = parseManualVolumeInput(els.seriesEditVolumeField.value);
+      cleanup();
+      els.seriesEditDialog.close();
+      resolve({
+        customSeries: seriesNormalized || null,
+        customVolume: parsedVol.volume,
+        customVolumeLabel: parsedVol.volumeLabel,
+      });
+    };
+
+    const onReset = () => {
+      cleanup();
+      els.seriesEditDialog.close();
+      resolve({
+        customSeries: null,
+        customVolume: null,
+        customVolumeLabel: null,
+      });
+    };
+
+    const onCancel = () => {
+      cleanup();
+      els.seriesEditDialog.close();
+      resolve(null);
+    };
+
+    els.seriesEditForm.addEventListener("submit", onSubmit);
+    els.seriesEditResetBtn.addEventListener("click", onReset);
+    els.seriesEditCancelBtn.addEventListener("click", onCancel);
+    els.seriesEditDialog.addEventListener("cancel", onCancel);
+
+    els.seriesEditDialog.showModal();
+    els.seriesEditSeriesField.focus();
+    els.seriesEditSeriesField.select();
+  });
+}
+
+function formatDateTime(ts) {
+  if (!ts) return "未同期";
+  return new Date(ts).toLocaleString("ja-JP", {
+    month: "numeric",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+function bookMatchesTagFilter(asin) {
+  const tags = state.userMeta[asin]?.tags || [];
+  if (state.untaggedOnly) {
+    return tags.length === 0;
+  }
+  if (state.selectedTags.size === 0) return true;
+  for (const required of state.selectedTags) {
+    if (!tags.some((t) => matchesHierarchyPrefix(t, required))) return false;
+  }
+  return true;
+}
+
+function bookMatchesSeriesFilter(book) {
+  if (!state.selectedSeriesPrefix) return true;
+  const effective = getEffectiveSeriesName(book, state.userMeta[book.asin]);
+  return matchesHierarchyPrefix(effective, state.selectedSeriesPrefix);
+}
+
+function getAllBooksArray() {
+  return Object.values(state.books);
+}
+
+function getTotalHighlightCount() {
+  let count = 0;
+  for (const list of Object.values(state.highlights)) {
+    if (Array.isArray(list)) count += list.length;
+  }
+  return count;
+}
+
+async function refreshStateAndRender() {
+  const loaded = await loadAllState();
+  state.books = loaded.books;
+  state.highlights = loaded.highlights;
+  state.userMeta = loaded.userMeta;
+  state.syncLog = loaded.syncLog;
+
+  for (const asin of Array.from(state.selectedAsins)) {
+    if (!state.books[asin]) state.selectedAsins.delete(asin);
+  }
+
+  renderAll();
+}
+
+function renderAll() {
+  renderHeaderStats();
+  renderSidebarSeriesTree();
+  renderSidebarTags();
+  renderViewToggle();
+  if (state.activeView === "shelf") {
+    renderShelfView();
+  } else {
+    renderHighlightsView();
+  }
+}
+
+function renderHeaderStats() {
+  const booksCount = getAllBooksArray().length;
+  const highlightsCount = getTotalHighlightCount();
+  els.bookCountPill.textContent = String(booksCount);
+  els.highlightCountPill.textContent = String(highlightsCount);
+
+  const nb = formatDateTime(state.syncLog.lastNotebookSyncAt);
+  const lib = formatDateTime(state.syncLog.lastLibrarySyncAt);
+  els.syncSummaryText.textContent = `書籍 ${booksCount} 冊 / ハイライト ${highlightsCount} 件（ノート: ${nb} / 蔵書: ${lib}）`;
+
+  els.syncNotebookBtn.disabled = state.syncing;
+  els.syncLibraryBtn.disabled = state.syncing;
+}
+
+function renderViewToggle() {
+  const isShelf = state.activeView === "shelf";
+  els.navShelfBtn.classList.toggle("active", isShelf);
+  els.navHighlightsBtn.classList.toggle("active", !isShelf);
+  els.shelfView.classList.toggle("hidden", !isShelf);
+  els.highlightsView.classList.toggle("hidden", isShelf);
+  els.shelfOptionsSection.classList.toggle("hidden", !isShelf);
+}
+
+async function openBookInKindleWeb(book) {
+  if (!book?.asin || book.asin.startsWith("DEMO")) {
+    showToast("デモデータのため Kindle Web ページを開けません（同期した Kindle 本ではブラウザで開きます）");
+    return;
+  }
+
+  const webUrl = buildKindleReaderUrl(book.asin);
+  if (typeof chrome !== "undefined" && chrome?.tabs?.create) {
+    await chrome.tabs.create({ url: webUrl, active: true });
+    return;
+  }
+  window.open(webUrl, "_blank", "noopener");
+}
+
+function renderTreeNodes(
+  container,
+  nodes,
+  { namespace, labelPrefix = "", isActive, onSelect, onDoubleClick = null, tooltipSuffix = "" }
+) {
+  for (const node of nodes) {
+    const nodeKey = `${namespace}:${node.path.toLowerCase()}`;
+    const hasChildren = node.children.length > 0;
+    const isCollapsed = hasChildren && state.collapsedTreeNodes.has(nodeKey);
+
+    const wrapper = document.createElement("div");
+    wrapper.className = "tree-node";
+
+    const row = document.createElement("div");
+    row.className = "tree-row";
+    row.style.setProperty("--depth", String(node.depth));
+
+    if (hasChildren) {
+      const caretBtn = document.createElement("button");
+      caretBtn.type = "button";
+      caretBtn.className = "tree-caret-btn";
+      caretBtn.textContent = isCollapsed ? "▶" : "▼";
+      caretBtn.title = isCollapsed ? "展開" : "折りたたむ";
+      caretBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (state.collapsedTreeNodes.has(nodeKey)) {
+          state.collapsedTreeNodes.delete(nodeKey);
+        } else {
+          state.collapsedTreeNodes.add(nodeKey);
+        }
+        renderAll();
+      });
+      row.appendChild(caretBtn);
+    } else {
+      const spacer = document.createElement("span");
+      spacer.className = "tree-caret-spacer";
+      row.appendChild(spacer);
+    }
+
+    const labelBtn = document.createElement("button");
+    labelBtn.type = "button";
+    labelBtn.className = `tree-label-btn${isActive(node.path) ? " active" : ""}`;
+    labelBtn.title = tooltipSuffix ? `${node.path}（${tooltipSuffix}）` : node.path;
+
+    const textSpan = document.createElement("span");
+    textSpan.className = "tree-label-text";
+    textSpan.textContent = `${labelPrefix}${node.name}`;
+
+    const pillSpan = document.createElement("span");
+    pillSpan.className = "count-pill";
+    pillSpan.textContent = String(node.count);
+
+    labelBtn.append(textSpan, pillSpan);
+    labelBtn.addEventListener("click", () => onSelect(node.path));
+    if (typeof onDoubleClick === "function") {
+      labelBtn.addEventListener("dblclick", (e) => {
+        e.stopPropagation();
+        onDoubleClick(node.path);
+      });
+    }
+
+    row.appendChild(labelBtn);
+    wrapper.appendChild(row);
+
+    if (hasChildren) {
+      const childrenWrap = document.createElement("div");
+      childrenWrap.className = `tree-children${isCollapsed ? " collapsed" : ""}`;
+      renderTreeNodes(childrenWrap, node.children, {
+        namespace,
+        labelPrefix,
+        isActive,
+        onSelect,
+        onDoubleClick,
+        tooltipSuffix,
+      });
+      wrapper.appendChild(childrenWrap);
+    }
+
+    container.appendChild(wrapper);
+  }
+}
+
+function renderSidebarSeriesTree() {
+  const entries = [];
+  for (const book of getAllBooksArray()) {
+    const effective = getEffectiveSeriesName(book, state.userMeta[book.asin]);
+    if (effective) {
+      entries.push({ path: effective, itemId: book.asin });
+    }
+  }
+
+  els.clearSeriesFilterBtn.classList.toggle("hidden", !state.selectedSeriesPrefix);
+
+  const container = els.seriesTreeList;
+  container.replaceChildren();
+
+  const tree = buildHierarchyTree(entries);
+  if (tree.length === 0) {
+    const emptyMsg = document.createElement("p");
+    emptyMsg.className = "tree-empty";
+    emptyMsg.textContent = "シリーズはまだありません";
+    container.appendChild(emptyMsg);
+    return;
+  }
+
+  renderTreeNodes(container, tree, {
+    namespace: "series",
+    isActive: (path) =>
+      Boolean(state.selectedSeriesPrefix) &&
+      normalizeHierarchyPath(state.selectedSeriesPrefix).toLowerCase() === path.toLowerCase(),
+    onSelect: (path) => {
+      const isSame =
+        Boolean(state.selectedSeriesPrefix) &&
+        normalizeHierarchyPath(state.selectedSeriesPrefix).toLowerCase() === path.toLowerCase();
+      state.selectedSeriesPrefix = isSame ? null : path;
+      renderAll();
+    },
+  });
+}
+
+function renderSidebarTags() {
+  const entries = [];
+  let untaggedCount = 0;
+
+  for (const book of getAllBooksArray()) {
+    const tags = state.userMeta[book.asin]?.tags || [];
+    if (tags.length === 0) {
+      untaggedCount += 1;
+    } else {
+      for (const tag of tags) {
+        entries.push({ path: tag, itemId: book.asin });
+      }
+    }
+  }
+
+  els.clearTagFilterBtn.classList.toggle(
+    "hidden",
+    state.selectedTags.size === 0 && !state.untaggedOnly
+  );
+
+  const container = els.tagFilterList;
+  container.replaceChildren();
+
+  const untaggedRow = document.createElement("div");
+  untaggedRow.className = "tree-row";
+  untaggedRow.style.setProperty("--depth", "1");
+
+  const spacer = document.createElement("span");
+  spacer.className = "tree-caret-spacer";
+  const untaggedBtn = document.createElement("button");
+  untaggedBtn.type = "button";
+  untaggedBtn.className = `tree-label-btn${state.untaggedOnly ? " active" : ""}`;
+  const untaggedLabel = document.createElement("span");
+  untaggedLabel.className = "tree-label-text";
+  untaggedLabel.textContent = "タグなし";
+  const untaggedPill = document.createElement("span");
+  untaggedPill.className = "count-pill";
+  untaggedPill.textContent = String(untaggedCount);
+  untaggedBtn.append(untaggedLabel, untaggedPill);
+  untaggedBtn.addEventListener("click", () => {
+    state.untaggedOnly = !state.untaggedOnly;
+    if (state.untaggedOnly) state.selectedTags.clear();
+    renderAll();
+  });
+  untaggedRow.append(spacer, untaggedBtn);
+  container.appendChild(untaggedRow);
+
+  const tree = buildHierarchyTree(entries);
+  renderTreeNodes(container, tree, {
+    namespace: "tag",
+    labelPrefix: "# ",
+    tooltipSuffix: "ダブルクリックで一括リネーム",
+    isActive: (path) => state.selectedTags.has(path),
+    onSelect: (path) => {
+      state.untaggedOnly = false;
+      if (state.selectedTags.has(path)) {
+        state.selectedTags.delete(path);
+      } else {
+        state.selectedTags.add(path);
+      }
+      renderAll();
+    },
+    onDoubleClick: async (path) => {
+      const input = await openInputDialog({
+        title: "タグを一括リネーム",
+        description: `「${path}」および配下のサブタグを全書籍で一括変更します（/ で階層指定可）`,
+        defaultValue: path,
+        placeholder: "新しいタグ名",
+        suggestions: collectTagSuggestions(),
+      });
+      if (input === null) return;
+      const nextPath = normalizeHierarchyPath(input);
+      if (!nextPath || nextPath === path) return;
+
+      await bulkRenameTagPrefix(path, nextPath);
+
+      const updatedSelected = new Set();
+      for (const sel of state.selectedTags) {
+        if (matchesHierarchyPrefix(sel, path)) {
+          updatedSelected.add(renameHierarchyPrefix(sel, path, nextPath));
+        } else {
+          updatedSelected.add(sel);
+        }
+      }
+      state.selectedTags = updatedSelected;
+      await refreshStateAndRender();
+      showToast(`タグ「${path}」を「${nextPath}」に変更しました`);
+    },
+  });
+}
+
+function createBookCoverElement(book) {
+  if (book.coverUrl) {
+    const img = document.createElement("img");
+    img.className = "book-cover";
+    img.src = book.coverUrl;
+    img.alt = "";
+    img.loading = "lazy";
+    img.addEventListener("error", () => {
+      const placeholder = createPlaceholderCover(book.title);
+      img.replaceWith(placeholder);
+    });
+    return img;
+  }
+  return createPlaceholderCover(book.title);
+}
+
+function createPlaceholderCover(title) {
+  const div = document.createElement("div");
+  div.className = "book-cover-placeholder";
+  div.textContent = (title || "BOOK").slice(0, 6);
+  return div;
+}
+
+function createBookCard(book) {
+  const meta = state.userMeta[book.asin] || { tags: [], customSeries: null };
+  const highlightList = state.highlights[book.asin] || [];
+
+  const card = document.createElement("article");
+  card.className = `book-card${state.selectedAsins.has(book.asin) ? " selected" : ""}`;
+  card.title = "ダブルクリックで Kindle Cloud Reader (Web) で開く";
+  card.addEventListener("dblclick", (e) => {
+    if (e.target.closest("button, input, a, .tag-chip")) return;
+    openBookInKindleWeb(book);
+  });
+
+  const coverCol = document.createElement("div");
+  coverCol.className = "book-cover-col";
+
+  const checkbox = document.createElement("input");
+  checkbox.type = "checkbox";
+  checkbox.checked = state.selectedAsins.has(book.asin);
+  checkbox.setAttribute("aria-label", `${book.title} を選択`);
+  checkbox.addEventListener("change", () => {
+    if (checkbox.checked) {
+      state.selectedAsins.add(book.asin);
+    } else {
+      state.selectedAsins.delete(book.asin);
+    }
+    card.classList.toggle("selected", checkbox.checked);
+    updateBulkBar();
+  });
+
+  coverCol.append(createBookCoverElement(book), checkbox);
+
+  const body = document.createElement("div");
+  body.className = "book-body";
+
+  const topRow = document.createElement("div");
+  topRow.className = "book-top-row";
+
+  const titleEl = document.createElement("h3");
+  titleEl.className = "book-title";
+  titleEl.textContent = book.title;
+  topRow.appendChild(titleEl);
+
+  const effectiveVol = getEffectiveVolume(book, meta);
+  if (effectiveVol.volumeLabel) {
+    const volBadge = document.createElement("span");
+    volBadge.className = `volume-badge${effectiveVol.isCustomVolume ? " custom" : ""}`;
+    volBadge.textContent = effectiveVol.volumeLabel;
+    if (effectiveVol.isCustomVolume) {
+      volBadge.title = "手動設定の巻数";
+    }
+    topRow.appendChild(volBadge);
+  }
+
+  const authorsEl = document.createElement("div");
+  authorsEl.className = "book-authors";
+  authorsEl.textContent = book.authors?.length ? book.authors.join(" / ") : "著者不明";
+
+  const tagsRow = document.createElement("div");
+  tagsRow.className = "book-tags";
+  const autoAuthorTagSet = new Set(buildAuthorTags(book.authors));
+
+  for (const tag of meta.tags || []) {
+    const chip = document.createElement("span");
+    chip.className = "tag-chip";
+    chip.title = "ダブルクリックでタグを編集";
+    chip.addEventListener("dblclick", async (e) => {
+      if (e.target.closest(".tag-remove-btn")) return;
+      e.stopPropagation();
+
+      const input = await openInputDialog({
+        title: "タグを編集",
+        description: `「${book.title}」のタグを編集します（/ で階層指定可。空欄で決定すると削除）`,
+        defaultValue: tag,
+        placeholder: "タグ名",
+        suggestions: collectTagSuggestions(),
+      });
+      if (input === null) return;
+
+      const nextTag = normalizeHierarchyPath(input);
+      if (nextTag === tag) return;
+
+      const nextSuppressed = new Set(meta.suppressedAutoTags || []);
+      let nextTags;
+      if (!nextTag) {
+        nextTags = (meta.tags || []).filter((t) => t !== tag);
+        if (autoAuthorTagSet.has(tag)) nextSuppressed.add(tag);
+      } else {
+        nextTags = (meta.tags || []).map((t) => (t === tag ? nextTag : t));
+        if (autoAuthorTagSet.has(tag)) nextSuppressed.add(tag);
+      }
+
+      await updateBookMeta(book.asin, {
+        tags: nextTags,
+        suppressedAutoTags: Array.from(nextSuppressed),
+      });
+      await refreshStateAndRender();
+    });
+
+    const label = document.createElement("span");
+    label.textContent = tag;
+
+    const rmBtn = document.createElement("button");
+    rmBtn.type = "button";
+    rmBtn.className = "tag-remove-btn";
+    rmBtn.textContent = "×";
+    rmBtn.title = `タグ「${tag}」を削除`;
+    rmBtn.addEventListener("click", async () => {
+      const nextTags = (meta.tags || []).filter((t) => t !== tag);
+      const nextSuppressed = new Set(meta.suppressedAutoTags || []);
+      if (autoAuthorTagSet.has(tag)) {
+        nextSuppressed.add(tag);
+      }
+      await updateBookMeta(book.asin, {
+        tags: nextTags,
+        suppressedAutoTags: Array.from(nextSuppressed),
+      });
+      await refreshStateAndRender();
+    });
+
+    chip.append(label, rmBtn);
+    tagsRow.appendChild(chip);
+  }
+
+  const addTagBtn = document.createElement("button");
+  addTagBtn.type = "button";
+  addTagBtn.className = "chip-add-btn";
+  addTagBtn.textContent = "+ タグ";
+  addTagBtn.addEventListener("click", async () => {
+    const input = await openInputDialog({
+      title: "タグを追加",
+      description: `「${book.title}」に追加するタグを入力（/ で階層指定、カンマ区切りで複数可）`,
+      placeholder: "例: 技術/設計, 読書状態/再読したい",
+      suggestions: collectTagSuggestions(),
+    });
+    if (!input) return;
+    const additions = input
+      .split(/[,、]/)
+      .map((s) => normalizeHierarchyPath(s))
+      .filter(Boolean);
+    if (additions.length === 0) return;
+    await updateBookMeta(book.asin, { tags: [...(meta.tags || []), ...additions] });
+    await refreshStateAndRender();
+  });
+  tagsRow.appendChild(addTagBtn);
+
+  const footer = document.createElement("div");
+  footer.className = "book-footer";
+
+  const hlBtn = document.createElement("button");
+  hlBtn.type = "button";
+  hlBtn.className = "btn btn-small btn-secondary";
+  hlBtn.textContent = `ハイライト ${highlightList.length} 件`;
+  hlBtn.disabled = highlightList.length === 0;
+  hlBtn.addEventListener("click", () => {
+    state.activeView = "highlights";
+    state.highlightBookAsin = book.asin;
+    renderAll();
+  });
+
+  const seriesBtn = document.createElement("button");
+  seriesBtn.type = "button";
+  seriesBtn.className = "btn btn-small btn-ghost";
+  seriesBtn.textContent =
+    meta.customSeries || effectiveVol.isCustomVolume ? "シリーズ・巻数変更" : "シリーズ・巻数指定";
+  seriesBtn.addEventListener("click", async () => {
+    const result = await openSeriesEditDialog(book, meta);
+    if (!result) return;
+    await updateBookMeta(book.asin, result);
+    await refreshStateAndRender();
+  });
+
+  footer.append(hlBtn, seriesBtn);
+  body.append(topRow, authorsEl, tagsRow, footer);
+  card.append(coverCol, body);
+  return card;
+}
+
+function updateBulkBar() {
+  const count = state.selectedAsins.size;
+  els.bulkBar.classList.toggle("hidden", count === 0);
+  els.bulkSelectedCount.textContent = `${count} 冊選択中`;
+}
+
+function createSeriesGroupElement(group) {
+  const isCollapsed = group.isSeries && state.collapsedSeries.has(group.key);
+
+  const section = document.createElement("section");
+  section.className = `series-group${isCollapsed ? " collapsed" : ""}`;
+
+  const header = document.createElement("div");
+  header.className = "series-header";
+
+  const toggleBtn = document.createElement("button");
+  toggleBtn.type = "button";
+  toggleBtn.className = "series-toggle-btn";
+  if (group.isSeries) {
+    const caret = document.createElement("span");
+    caret.className = "series-caret";
+    caret.textContent = isCollapsed ? "▶" : "▼";
+    toggleBtn.appendChild(caret);
+  }
+
+  const firstWithCover = group.books.find((b) => b.coverUrl);
+  if (firstWithCover) {
+    const miniImg = document.createElement("img");
+    miniImg.className = "series-mini-cover";
+    miniImg.src = firstWithCover.coverUrl;
+    miniImg.alt = "";
+    miniImg.loading = "lazy";
+    toggleBtn.appendChild(miniImg);
+  }
+
+  if (group.parentPath) {
+    const crumb = document.createElement("span");
+    crumb.className = "series-parent-crumb";
+    crumb.textContent = `${group.parentPath} /`;
+    toggleBtn.appendChild(crumb);
+  }
+
+  const titleSpan = document.createElement("span");
+  titleSpan.className = "series-title";
+  titleSpan.textContent = group.leafName || group.name;
+  toggleBtn.appendChild(titleSpan);
+
+  const countBadge = document.createElement("span");
+  countBadge.className = "series-badge";
+  countBadge.textContent = `${group.books.length} 冊`;
+  toggleBtn.appendChild(countBadge);
+
+  if (group.totalHighlights > 0) {
+    const hlBadge = document.createElement("span");
+    hlBadge.className = "series-badge";
+    hlBadge.textContent = `ハイライト ${group.totalHighlights}`;
+    toggleBtn.appendChild(hlBadge);
+  }
+
+  if (group.hasCustomSeries) {
+    const customBadge = document.createElement("span");
+    customBadge.className = "series-badge custom";
+    customBadge.textContent = "手動シリーズ";
+    toggleBtn.appendChild(customBadge);
+  }
+
+  if (group.isSeries) {
+    toggleBtn.addEventListener("click", () => {
+      if (state.collapsedSeries.has(group.key)) {
+        state.collapsedSeries.delete(group.key);
+      } else {
+        state.collapsedSeries.add(group.key);
+      }
+      section.classList.toggle("collapsed");
+      const caret = toggleBtn.querySelector(".series-caret");
+      if (caret) {
+        caret.textContent = section.classList.contains("collapsed") ? "▶" : "▼";
+      }
+    });
+  }
+
+  const actions = document.createElement("div");
+  actions.className = "series-actions";
+
+  const addSeriesTagBtn = document.createElement("button");
+  addSeriesTagBtn.type = "button";
+  addSeriesTagBtn.className = "btn btn-small btn-ghost";
+  addSeriesTagBtn.textContent = "一括タグ";
+  addSeriesTagBtn.addEventListener("click", async () => {
+    const tag = await openInputDialog({
+      title: "シリーズにタグを一括追加",
+      description: `「${group.name}」の ${group.books.length} 冊すべてにタグを追加します（/ で階層指定可）`,
+      placeholder: "例: ジャンル/漫画",
+      suggestions: collectTagSuggestions(),
+    });
+    const clean = normalizeHierarchyPath(tag || "");
+    if (!clean) return;
+    await bulkAddTag(
+      group.books.map((b) => b.asin),
+      clean
+    );
+    await refreshStateAndRender();
+  });
+  actions.appendChild(addSeriesTagBtn);
+
+  if (group.isSeries) {
+    const renameSeriesBtn = document.createElement("button");
+    renameSeriesBtn.type = "button";
+    renameSeriesBtn.className = "btn btn-small btn-ghost";
+    renameSeriesBtn.textContent = "シリーズ名変更";
+    renameSeriesBtn.addEventListener("click", async () => {
+      const nextName = await openInputDialog({
+        title: "シリーズ名を変更",
+        description: "階層パスも変更できます（/ 区切り）。空欄で決定すると手動シリーズ指定を解除します",
+        defaultValue: group.name,
+        placeholder: "新しいシリーズ名",
+        suggestions: collectSeriesSuggestions(),
+      });
+      if (nextName === null) return;
+      await bulkSetCustomSeries(
+        group.books.map((b) => b.asin),
+        normalizeHierarchyPath(nextName) || null
+      );
+      await refreshStateAndRender();
+    });
+    actions.appendChild(renameSeriesBtn);
+  }
+
+  header.append(toggleBtn, actions);
+
+  const grid = document.createElement("div");
+  grid.className = "books-grid";
+  for (const book of group.books) {
+    grid.appendChild(createBookCard(book));
+  }
+
+  section.append(header, grid);
+  return section;
+}
+
+function createSeriesFolderElement(folder) {
+  const folderKey = folder.path.toLowerCase();
+  const isCollapsed = state.collapsedSeriesFolders.has(folderKey);
+
+  const section = document.createElement("section");
+  section.className = `series-folder${isCollapsed ? " collapsed" : ""}`;
+
+  const header = document.createElement("div");
+  header.className = "series-folder-header";
+
+  const toggleBtn = document.createElement("button");
+  toggleBtn.type = "button";
+  toggleBtn.className = "series-toggle-btn";
+
+  const caret = document.createElement("span");
+  caret.className = "series-caret";
+  caret.textContent = isCollapsed ? "▶" : "▼";
+
+  const titleSpan = document.createElement("span");
+  titleSpan.className = "series-folder-title";
+  titleSpan.textContent = folder.name;
+
+  const countBadge = document.createElement("span");
+  countBadge.className = "series-badge";
+  countBadge.textContent = `${folder.totalBooks} 冊`;
+
+  toggleBtn.append(caret, titleSpan, countBadge);
+
+  if (folder.totalHighlights > 0) {
+    const hlBadge = document.createElement("span");
+    hlBadge.className = "series-badge";
+    hlBadge.textContent = `ハイライト ${folder.totalHighlights}`;
+    toggleBtn.appendChild(hlBadge);
+  }
+
+  toggleBtn.addEventListener("click", () => {
+    if (state.collapsedSeriesFolders.has(folderKey)) {
+      state.collapsedSeriesFolders.delete(folderKey);
+    } else {
+      state.collapsedSeriesFolders.add(folderKey);
+    }
+    section.classList.toggle("collapsed");
+    caret.textContent = section.classList.contains("collapsed") ? "▶" : "▼";
+  });
+
+  const actions = document.createElement("div");
+  actions.className = "series-actions";
+
+  const addFolderTagBtn = document.createElement("button");
+  addFolderTagBtn.type = "button";
+  addFolderTagBtn.className = "btn btn-small btn-ghost";
+  addFolderTagBtn.textContent = "一括タグ";
+  addFolderTagBtn.addEventListener("click", async () => {
+    const tag = await openInputDialog({
+      title: "階層フォルダにタグを一括追加",
+      description: `「${folder.path}」配下の ${folder.allAsins.length} 冊すべてにタグを追加します（/ で階層指定可）`,
+      placeholder: "例: 技術/基礎",
+      suggestions: collectTagSuggestions(),
+    });
+    const clean = normalizeHierarchyPath(tag || "");
+    if (!clean) return;
+    await bulkAddTag(folder.allAsins, clean);
+    await refreshStateAndRender();
+  });
+
+  const renameFolderBtn = document.createElement("button");
+  renameFolderBtn.type = "button";
+  renameFolderBtn.className = "btn btn-small btn-ghost";
+  renameFolderBtn.textContent = "階層名変更";
+  renameFolderBtn.addEventListener("click", async () => {
+    const nextPrefix = await openInputDialog({
+      title: "シリーズ階層名を変更",
+      description: `「${folder.path}」および配下の階層パスを一括変更します（空欄でこの階層を外す）`,
+      defaultValue: folder.path,
+      placeholder: "例: 技術書/ソフトウェア",
+      suggestions: collectSeriesSuggestions(),
+    });
+    if (nextPrefix === null) return;
+    await bulkRenameSeriesPrefix(folder.path, nextPrefix);
+    await refreshStateAndRender();
+  });
+
+  actions.append(addFolderTagBtn, renameFolderBtn);
+  header.append(toggleBtn, actions);
+
+  const body = document.createElement("div");
+  body.className = "series-folder-body";
+  renderFolderTreeContent(body, folder);
+
+  section.append(header, body);
+  return section;
+}
+
+function renderFolderTreeContent(container, folderNode) {
+  for (const childFolder of folderNode.children || []) {
+    container.appendChild(createSeriesFolderElement(childFolder));
+  }
+  for (const group of folderNode.groups || []) {
+    container.appendChild(createSeriesGroupElement(group));
+  }
+}
+
+function renderShelfView() {
+  updateBulkBar();
+  const query = state.shelfSearch.trim().toLowerCase();
+
+  const allBooks = getAllBooksArray();
+  const filteredBooks = allBooks.filter((book) => {
+    if (!bookMatchesSeriesFilter(book)) return false;
+    if (!bookMatchesTagFilter(book.asin)) return false;
+    if (state.onlyWithHighlights && !(state.highlights[book.asin]?.length > 0)) {
+      return false;
+    }
+    if (query) {
+      const meta = state.userMeta[book.asin];
+      const hay = [
+        book.title,
+        ...(book.authors || []),
+        book.autoSeries || "",
+        meta?.customSeries || "",
+      ]
+        .join(" ")
+        .toLowerCase();
+      if (!hay.includes(query)) return false;
+    }
+    return true;
+  });
+
+  let groups = groupBooksBySeries(filteredBooks, state.userMeta, state.highlights);
+  if (state.onlySeries) {
+    groups = groups.filter((g) => g.isSeries);
+  }
+
+  groups.sort((a, b) => {
+    if (state.shelfSort === "bookCount") {
+      return b.books.length - a.books.length || a.name.localeCompare(b.name, "ja");
+    }
+    if (state.shelfSort === "highlightCount") {
+      return b.totalHighlights - a.totalHighlights || a.name.localeCompare(b.name, "ja");
+    }
+    if (state.shelfSort === "syncedAt") {
+      const aMax = Math.max(...a.books.map((x) => x.syncedAt || 0));
+      const bMax = Math.max(...b.books.map((x) => x.syncedAt || 0));
+      return bMax - aMax;
+    }
+    return a.name.localeCompare(b.name, "ja");
+  });
+
+  const container = els.shelfListContainer;
+  container.replaceChildren();
+
+  if (allBooks.length === 0) {
+    container.appendChild(createEmptyLibraryState());
+    return;
+  }
+
+  if (groups.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "empty-state";
+    const h3 = document.createElement("h3");
+    h3.textContent = "条件に一致する書籍がありません";
+    const p = document.createElement("p");
+    p.textContent = "検索キーワードやシリーズ・タグフィルタ、表示オプションを見直してください。";
+    empty.append(h3, p);
+    container.appendChild(empty);
+    return;
+  }
+
+  const folderTree = buildSeriesFolderTree(groups);
+  renderFolderTreeContent(container, folderTree);
+}
+
+function createEmptyLibraryState() {
+  const empty = document.createElement("div");
+  empty.className = "empty-state";
+
+  const h3 = document.createElement("h3");
+  h3.textContent = "まだ書籍データがありません";
+
+  const p = document.createElement("p");
+  p.textContent =
+    "ブラウザで Kindle（read.amazon.co.jp）にログインした状態で「ハイライト同期」または「蔵書同期」を押すか、「デモ読込」で動作を確認できます。";
+
+  const actions = document.createElement("div");
+  actions.className = "empty-actions";
+
+  const nbBtn = document.createElement("button");
+  nbBtn.type = "button";
+  nbBtn.className = "btn btn-primary";
+  nbBtn.textContent = "ハイライト同期を始める";
+  nbBtn.addEventListener("click", () => startSync("notebook"));
+
+  const demoBtn = document.createElement("button");
+  demoBtn.type = "button";
+  demoBtn.className = "btn btn-secondary";
+  demoBtn.textContent = "デモデータを読み込む";
+  demoBtn.addEventListener("click", handleSeedDemo);
+
+  actions.append(nbBtn, demoBtn);
+  empty.append(h3, p, actions);
+  return empty;
+}
+
+function populateHighlightBookOptions() {
+  const select = els.highlightBookSelect;
+  const currentVal = state.highlightBookAsin;
+  select.replaceChildren();
+
+  const allOpt = document.createElement("option");
+  allOpt.value = "";
+  allOpt.textContent = "すべての書籍";
+  select.appendChild(allOpt);
+
+  const booksWithHighlights = getAllBooksArray()
+    .filter((b) => (state.highlights[b.asin]?.length || 0) > 0)
+    .sort((a, b) => a.title.localeCompare(b.title, "ja"));
+
+  for (const book of booksWithHighlights) {
+    const opt = document.createElement("option");
+    opt.value = book.asin;
+    opt.textContent = `${book.title} (${state.highlights[book.asin].length})`;
+    select.appendChild(opt);
+  }
+
+  select.value = booksWithHighlights.some((b) => b.asin === currentVal) ? currentVal : "";
+  state.highlightBookAsin = select.value;
+}
+
+function getFilteredHighlights() {
+  const query = state.highlightSearch.trim().toLowerCase();
+  const rows = [];
+
+  for (const [asin, items] of Object.entries(state.highlights)) {
+    if (!Array.isArray(items) || items.length === 0) continue;
+    if (state.highlightBookAsin && asin !== state.highlightBookAsin) continue;
+    if (!bookMatchesTagFilter(asin)) continue;
+
+    const book = state.books[asin] || { asin, title: asin, authors: [] };
+    if (!bookMatchesSeriesFilter(book)) continue;
+    const meta = state.userMeta[asin] || { tags: [] };
+
+    for (const item of items) {
+      if (state.highlightColor && item.color !== state.highlightColor) continue;
+      if (query) {
+        const hay = [item.text, item.note, book.title, ...(book.authors || []), ...(meta.tags || [])]
+          .join(" ")
+          .toLowerCase();
+        if (!hay.includes(query)) continue;
+      }
+      rows.push({ item, book, meta });
+    }
+  }
+
+  return rows;
+}
+
+function formatHighlightMarkdown(item, book) {
+  const lines = [`> ${item.text || "(本文なし)"}`];
+  if (item.note) {
+    lines.push(`- メモ: ${item.note}`);
+  }
+  const metaParts = [book.title];
+  if (item.location) metaParts.push(item.location);
+  lines.push(`- 出典: ${metaParts.join(" / ")}`);
+  return lines.join("\n");
+}
+
+function formatGroupedMarkdown(rows) {
+  const byBook = new Map();
+  for (const row of rows) {
+    if (!byBook.has(row.book.asin)) {
+      byBook.set(row.book.asin, { book: row.book, items: [] });
+    }
+    byBook.get(row.book.asin).items.push(row.item);
+  }
+
+  const sections = [];
+  for (const { book, items } of byBook.values()) {
+    const lines = [`## ${book.title}`];
+    if (book.authors?.length) {
+      lines.push(`著者: ${book.authors.join(", ")}`);
+    }
+    lines.push("");
+    for (const item of items) {
+      lines.push(`> ${item.text || "(本文なし)"}`);
+      if (item.location) lines.push(`- 位置: ${item.location}`);
+      if (item.note) lines.push(`- メモ: ${item.note}`);
+      lines.push("");
+    }
+    sections.push(lines.join("\n"));
+  }
+  return sections.join("\n---\n\n");
+}
+
+function renderHighlightsView() {
+  populateHighlightBookOptions();
+  const rows = getFilteredHighlights();
+  const activeFilters = [];
+  if (state.selectedSeriesPrefix) {
+    activeFilters.push(`シリーズ階層: ${state.selectedSeriesPrefix}`);
+  }
+  if (state.untaggedOnly) {
+    activeFilters.push("タグ: タグなし");
+  } else if (state.selectedTags.size > 0) {
+    activeFilters.push(`タグ: ${Array.from(state.selectedTags).map((t) => `#${t}`).join(" AND ")}`);
+  }
+  els.highlightsMetaInfo.textContent =
+    activeFilters.length > 0
+      ? `${rows.length} 件のハイライトを表示中（${activeFilters.join(" / ")}）`
+      : `${rows.length} 件のハイライトを表示中`;
+
+  const container = els.highlightsListContainer;
+  container.replaceChildren();
+
+  if (rows.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "empty-state";
+    const h3 = document.createElement("h3");
+    h3.textContent = "表示できるハイライトがありません";
+    const p = document.createElement("p");
+    p.textContent =
+      getTotalHighlightCount() === 0
+        ? "「ハイライト同期」または「デモ読込」を実行すると一覧表示されます。"
+        : "検索条件や色・タグフィルタを見直してください。";
+    empty.append(h3, p);
+    container.appendChild(empty);
+    return;
+  }
+
+  for (const { item, book, meta } of rows) {
+    const card = document.createElement("article");
+    card.className = `highlight-card color-${item.color || "yellow"}`;
+
+    const textEl = document.createElement("p");
+    textEl.className = "highlight-text";
+    textEl.textContent = item.text || "(ハイライト本文なし)";
+    card.appendChild(textEl);
+
+    if (item.note) {
+      const noteEl = document.createElement("p");
+      noteEl.className = "highlight-note";
+      noteEl.textContent = `メモ: ${item.note}`;
+      card.appendChild(noteEl);
+    }
+
+    const footer = document.createElement("div");
+    footer.className = "highlight-footer";
+
+    const sourceDiv = document.createElement("div");
+    sourceDiv.className = "highlight-source";
+
+    const bookNameSpan = document.createElement("strong");
+    bookNameSpan.textContent = book.title;
+    sourceDiv.appendChild(bookNameSpan);
+
+    if (item.location) {
+      const locSpan = document.createElement("span");
+      locSpan.textContent = item.location;
+      sourceDiv.appendChild(locSpan);
+    }
+
+    for (const tag of meta.tags || []) {
+      const chip = document.createElement("span");
+      chip.className = "tag-chip";
+      chip.textContent = `#${tag}`;
+      sourceDiv.appendChild(chip);
+    }
+
+    const copyBtn = document.createElement("button");
+    copyBtn.type = "button";
+    copyBtn.className = "btn btn-small btn-ghost";
+    copyBtn.textContent = "Markdown コピー";
+    copyBtn.addEventListener("click", async () => {
+      await navigator.clipboard.writeText(formatHighlightMarkdown(item, book));
+      showToast("ハイライトを Markdown 形式でコピーしました");
+    });
+
+    footer.append(sourceDiv, copyBtn);
+    card.appendChild(footer);
+    container.appendChild(card);
+  }
+}
+
+/* ---------------- Kindle 同期オーケストレーション ---------------- */
+
+function setSyncUiState(active, { source = null, message = "", current = 0, total = null } = {}) {
+  state.syncing = active;
+  if (!active) {
+    state.syncTabId = null;
+    state.syncSource = null;
+  } else if (source) {
+    state.syncSource = source;
+  }
+
+  els.syncBanner.classList.toggle("hidden", !active);
+  if (active) {
+    els.syncSourceLabel.textContent =
+      state.syncSource === "library" ? "蔵書同期" : "ハイライト同期";
+    els.syncProgressMessage.textContent = message;
+    if (typeof total === "number" && total > 0) {
+      els.syncProgressBar.max = total;
+      els.syncProgressBar.value = current;
+    } else {
+      els.syncProgressBar.removeAttribute("value");
+    }
+  }
+  renderHeaderStats();
+}
+
+function waitForTabComplete(tabId, timeoutMs = 25000) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      cleanup();
+      reject(new Error("Kindle ページの読み込みがタイムアウトしました"));
+    }, timeoutMs);
+
+    const onUpdated = (updatedId, changeInfo, tab) => {
+      if (updatedId === tabId && changeInfo.status === "complete") {
+        cleanup();
+        resolve(tab);
+      }
+    };
+
+    const onRemoved = (removedId) => {
+      if (removedId === tabId) {
+        cleanup();
+        reject(new Error("同期用タブが閉じられました"));
+      }
+    };
+
+    function cleanup() {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      chrome.tabs.onUpdated.removeListener(onUpdated);
+      chrome.tabs.onRemoved.removeListener(onRemoved);
+    }
+
+    chrome.tabs.onUpdated.addListener(onUpdated);
+    chrome.tabs.onRemoved.addListener(onRemoved);
+  });
+}
+
+async function ensureKindleTab(source) {
+  const targetUrl = source === "library" ? KINDLE_LIBRARY_URL : KINDLE_NOTEBOOK_URL;
+  const queryPattern =
+    source === "library"
+      ? ["https://read.amazon.co.jp/kindle-library*", "https://read.amazon.co.jp/"]
+      : ["https://read.amazon.co.jp/notebook*"];
+
+  const existing = await chrome.tabs.query({ url: queryPattern });
+  let tab = existing[0];
+
+  if (!tab) {
+    tab = await chrome.tabs.create({ url: targetUrl, active: false });
+    tab = await waitForTabComplete(tab.id);
+  } else if (tab.status !== "complete") {
+    tab = await waitForTabComplete(tab.id);
+  }
+
+  const currentUrl = tab.url || "";
+  if (!currentUrl.startsWith("https://read.amazon.co.jp/") || currentUrl.includes("/ap/signin")) {
+    await chrome.tabs.update(tab.id, { active: true });
+    throw new Error("Kindle にログインしてから再度同期してください");
+  }
+
+  return tab;
+}
+
+async function ensureCollectorReady(tabId, source) {
+  try {
+    const ping = await chrome.tabs.sendMessage(tabId, { type: "PING" });
+    if (ping?.ok && ping.collector === source) return;
+  } catch {
+    // 未注入のためフォールバックで注入する
+  }
+
+  const files =
+    source === "library"
+      ? ["content/kindle-selectors.js", "content/library-collector.js"]
+      : ["content/kindle-selectors.js", "content/notebook-collector.js"];
+
+  await chrome.scripting.executeScript({
+    target: { tabId },
+    files,
+  });
+
+  const retry = await chrome.tabs.sendMessage(tabId, { type: "PING" });
+  if (!retry?.ok) {
+    throw new Error("Kindle ページへのスクリプト注入に失敗しました");
+  }
+}
+
+async function startSync(source) {
+  if (state.syncing) return;
+
+  setSyncUiState(true, {
+    source,
+    message: "Kindle タブを準備中...",
+  });
+
+  try {
+    const tab = await ensureKindleTab(source);
+    state.syncTabId = tab.id;
+    await ensureCollectorReady(tab.id, source);
+
+    if (source === "notebook") {
+      const existingDates = {};
+      for (const [asin, book] of Object.entries(state.books)) {
+        if (book.lastAnnotatedDate) existingDates[asin] = book.lastAnnotatedDate;
+      }
+      await chrome.tabs.sendMessage(tab.id, {
+        type: "SYNC_NOTEBOOK",
+        options: { existingDates, forceFullSync: false },
+      });
+    } else {
+      await chrome.tabs.sendMessage(tab.id, { type: "SYNC_LIBRARY" });
+    }
+  } catch (err) {
+    setSyncUiState(false);
+    showToast(err?.message || "同期を開始できませんでした", true);
+  }
+}
+
+chrome.runtime.onMessage.addListener((msg) => {
+  if (!msg || typeof msg !== "object") return;
+
+  if (msg.type === "SYNC_PROGRESS" && state.syncing) {
+    const progressText =
+      typeof msg.total === "number"
+        ? `${msg.current} / ${msg.total} 冊目: ${msg.title || ""}${msg.skipped ? "（変更なし・スキップ）" : ""}`
+        : msg.title || "同期中...";
+    setSyncUiState(true, {
+      source: msg.source,
+      message: progressText,
+      current: msg.current || 0,
+      total: msg.total ?? null,
+    });
+    return;
+  }
+
+  if (msg.type === "SYNC_COMPLETE" && state.syncing) {
+    (async () => {
+      try {
+        await mergeSyncedBooks(msg.books || [], msg.source);
+        if (msg.highlightsByAsin) {
+          await mergeSyncedHighlights(msg.highlightsByAsin);
+        }
+        await refreshStateAndRender();
+
+        const stats = msg.stats || {};
+        const summary =
+          msg.source === "notebook"
+            ? `ハイライト同期完了（全 ${stats.totalBooks ?? 0} 冊 / 取得 ${stats.fetchedBooks ?? 0} / スキップ ${stats.skippedBooks ?? 0}）`
+            : `蔵書同期完了（${stats.totalBooks ?? 0} 冊）`;
+        showToast(summary);
+      } catch (err) {
+        showToast(`保存エラー: ${err?.message || err}`, true);
+      } finally {
+        setSyncUiState(false);
+      }
+    })();
+    return;
+  }
+
+  if (msg.type === "SYNC_ERROR" && state.syncing) {
+    const tabId = state.syncTabId;
+    setSyncUiState(false);
+    showToast(msg.message || "同期中にエラーが発生しました", msg.code !== "CANCELLED");
+    if (msg.code === "AUTH_REQUIRED" && typeof tabId === "number") {
+      chrome.tabs.update(tabId, { active: true }).catch(() => {});
+    }
+  }
+});
+
+chrome.tabs.onRemoved.addListener((tabId) => {
+  if (state.syncing && state.syncTabId === tabId) {
+    setSyncUiState(false);
+    showToast("同期中の Kindle タブが閉じられたため中断しました", true);
+  }
+});
+
+/* ---------------- UI イベント登録 ---------------- */
+
+async function handleSeedDemo() {
+  await seedDemoData();
+  await refreshStateAndRender();
+  showToast("デモデータを読み込みました");
+}
+
+function bindEvents() {
+  els.syncNotebookBtn.addEventListener("click", () => startSync("notebook"));
+  els.syncLibraryBtn.addEventListener("click", () => startSync("library"));
+
+  els.cancelSyncBtn.addEventListener("click", () => {
+    if (typeof state.syncTabId === "number") {
+      chrome.tabs.sendMessage(state.syncTabId, { type: "CANCEL_SYNC" }).catch(() => {});
+    }
+    setSyncUiState(false);
+    showToast("同期をキャンセルしました");
+  });
+
+  els.navShelfBtn.addEventListener("click", () => {
+    state.activeView = "shelf";
+    renderAll();
+  });
+
+  els.navHighlightsBtn.addEventListener("click", () => {
+    state.activeView = "highlights";
+    renderAll();
+  });
+
+  els.clearSeriesFilterBtn.addEventListener("click", () => {
+    state.selectedSeriesPrefix = null;
+    renderAll();
+  });
+
+  els.clearTagFilterBtn.addEventListener("click", () => {
+    state.selectedTags.clear();
+    state.untaggedOnly = false;
+    renderAll();
+  });
+
+  els.onlySeriesCheck.addEventListener("change", () => {
+    state.onlySeries = els.onlySeriesCheck.checked;
+    renderShelfView();
+  });
+
+  els.onlyWithHighlightsCheck.addEventListener("change", () => {
+    state.onlyWithHighlights = els.onlyWithHighlightsCheck.checked;
+    renderShelfView();
+  });
+
+  els.shelfSearchInput.addEventListener("input", () => {
+    state.shelfSearch = els.shelfSearchInput.value;
+    renderShelfView();
+  });
+
+  els.shelfSortSelect.addEventListener("change", () => {
+    state.shelfSort = els.shelfSortSelect.value;
+    renderShelfView();
+  });
+
+  els.expandAllBtn.addEventListener("click", () => {
+    state.collapsedSeries.clear();
+    state.collapsedSeriesFolders.clear();
+    renderShelfView();
+  });
+
+  els.collapseAllBtn.addEventListener("click", () => {
+    const groups = groupBooksBySeries(getAllBooksArray(), state.userMeta, state.highlights);
+    for (const g of groups) {
+      if (g.isSeries) state.collapsedSeries.add(g.key);
+      const segs = splitHierarchyPath(g.name);
+      for (let i = 1; i < segs.length; i += 1) {
+        state.collapsedSeriesFolders.add(segs.slice(0, i).join("/").toLowerCase());
+      }
+    }
+    renderShelfView();
+  });
+
+  els.bulkMergeSeriesBtn.addEventListener("click", async () => {
+    const asins = Array.from(state.selectedAsins);
+    if (asins.length === 0) return;
+    const name = await openInputDialog({
+      title: "選択した本をシリーズにまとめる",
+      description: `${asins.length} 冊に設定するシリーズ名を入力してください（/ で階層指定可）`,
+      placeholder: "例: 漫画/ファンタジー/作品名",
+      suggestions: collectSeriesSuggestions(),
+    });
+    const clean = normalizeHierarchyPath(name || "");
+    if (!clean) return;
+    await bulkSetCustomSeries(asins, clean);
+    state.selectedAsins.clear();
+    await refreshStateAndRender();
+    showToast(`「${clean}」シリーズにまとめました`);
+  });
+
+  els.bulkAddTagBtn.addEventListener("click", async () => {
+    const asins = Array.from(state.selectedAsins);
+    if (asins.length === 0) return;
+    const tag = await openInputDialog({
+      title: "選択した本にタグを一括追加",
+      description: `${asins.length} 冊に追加するタグを入力してください（/ で階層指定可）`,
+      placeholder: "例: 技術/設計",
+      suggestions: collectTagSuggestions(),
+    });
+    const clean = normalizeHierarchyPath(tag || "");
+    if (!clean) return;
+    await bulkAddTag(asins, clean);
+    await refreshStateAndRender();
+    showToast(`タグ「${clean}」を追加しました`);
+  });
+
+  els.bulkClearBtn.addEventListener("click", () => {
+    state.selectedAsins.clear();
+    renderShelfView();
+  });
+
+  els.highlightSearchInput.addEventListener("input", () => {
+    state.highlightSearch = els.highlightSearchInput.value;
+    renderHighlightsView();
+  });
+
+  els.highlightBookSelect.addEventListener("change", () => {
+    state.highlightBookAsin = els.highlightBookSelect.value;
+    renderHighlightsView();
+  });
+
+  els.highlightColorSelect.addEventListener("change", () => {
+    state.highlightColor = els.highlightColorSelect.value;
+    renderHighlightsView();
+  });
+
+  els.copyAllMdBtn.addEventListener("click", async () => {
+    const rows = getFilteredHighlights();
+    if (rows.length === 0) {
+      showToast("コピー対象のハイライトがありません", true);
+      return;
+    }
+    await navigator.clipboard.writeText(formatGroupedMarkdown(rows));
+    showToast(`${rows.length} 件のハイライトを Markdown 形式でコピーしました`);
+  });
+
+  els.exportJsonBtn.addEventListener("click", async () => {
+    const payload = await exportBackup({ includeLibraryData: true });
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `shelflayer-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    showToast("バックアップ JSON を書き出しました");
+  });
+
+  els.importJsonBtn.addEventListener("click", () => {
+    els.importFileInput.click();
+  });
+
+  els.importFileInput.addEventListener("change", async () => {
+    const file = els.importFileInput.files?.[0];
+    els.importFileInput.value = "";
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const json = JSON.parse(text);
+      await importBackup(json, { mode: "restore_all" });
+      await refreshStateAndRender();
+      showToast("バックアップ JSON を復元しました");
+    } catch (err) {
+      showToast(`JSON の読み込みに失敗しました: ${err?.message || err}`, true);
+    }
+  });
+
+  els.seedDemoBtn.addEventListener("click", handleSeedDemo);
+
+  els.clearAllBtn.addEventListener("click", async () => {
+    if (!confirm("保存されている書籍・ハイライト・タグをすべて削除しますか？")) return;
+    await clearAllData();
+    state.selectedAsins.clear();
+    state.selectedSeriesPrefix = null;
+    state.selectedTags.clear();
+    state.untaggedOnly = false;
+    await refreshStateAndRender();
+    showToast("すべてのデータを削除しました");
+  });
+}
+
+bindEvents();
+(async () => {
+  await syncAuthorTagsForAllBooks();
+  await refreshStateAndRender();
+})();

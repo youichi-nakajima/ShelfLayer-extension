@@ -1,0 +1,220 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ShelfLayer - Kindle シリーズ・タグ・ハイライト管理</title>
+  <link rel="icon" type="image/png" href="../icons/icon-32.png" />
+  <link rel="stylesheet" href="app.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-brand">
+      <img src="../icons/icon.svg" alt="ShelfLayer" class="brand-icon" />
+      <div>
+        <h1 class="brand-title">ShelfLayer</h1>
+        <p class="brand-sub" id="syncSummaryText">同期待機中</p>
+      </div>
+    </div>
+
+    <div class="topbar-actions">
+      <button type="button" class="btn btn-primary" id="syncNotebookBtn">ハイライト同期</button>
+      <button type="button" class="btn btn-secondary" id="syncLibraryBtn">蔵書同期</button>
+      <div class="divider-v" aria-hidden="true"></div>
+      <button type="button" class="btn btn-ghost" id="exportJsonBtn">JSON書き出し</button>
+      <button type="button" class="btn btn-ghost" id="importJsonBtn">JSON読み込み</button>
+      <input type="file" id="importFileInput" accept="application/json,.json" hidden />
+      <button type="button" class="btn btn-ghost" id="seedDemoBtn">デモ読込</button>
+      <button type="button" class="btn btn-danger-ghost" id="clearAllBtn">全削除</button>
+    </div>
+  </header>
+
+  <section class="sync-banner hidden" id="syncBanner" aria-live="polite">
+    <div class="sync-banner-info">
+      <span class="sync-badge" id="syncSourceLabel">同期中</span>
+      <span class="sync-message" id="syncProgressMessage">準備中...</span>
+    </div>
+    <div class="sync-progress-wrap">
+      <progress id="syncProgressBar" max="100" value="0"></progress>
+      <button type="button" class="btn btn-small btn-danger-ghost" id="cancelSyncBtn">キャンセル</button>
+    </div>
+  </section>
+
+  <div class="toast hidden" id="toast" role="status" aria-live="polite"></div>
+
+  <div class="layout">
+    <aside class="sidebar">
+      <nav class="nav-group" aria-label="表示切替">
+        <button type="button" class="nav-btn active" id="navShelfBtn" data-view="shelf">
+          <span>本棚（シリーズ）</span>
+          <span class="count-pill" id="bookCountPill">0</span>
+        </button>
+        <button type="button" class="nav-btn" id="navHighlightsBtn" data-view="highlights">
+          <span>ハイライト一覧</span>
+          <span class="count-pill" id="highlightCountPill">0</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-section">
+        <div class="sidebar-section-header">
+          <h2>シリーズ階層</h2>
+          <button type="button" class="text-link hidden" id="clearSeriesFilterBtn">解除</button>
+        </div>
+        <div class="tree-list" id="seriesTreeList"></div>
+      </div>
+
+      <div class="sidebar-section">
+        <div class="sidebar-section-header">
+          <h2>タグ階層</h2>
+          <button type="button" class="text-link hidden" id="clearTagFilterBtn">解除</button>
+        </div>
+        <div class="tree-list" id="tagFilterList"></div>
+      </div>
+
+      <div class="sidebar-section" id="shelfOptionsSection">
+        <h2>表示オプション</h2>
+        <label class="checkbox-row">
+          <input type="checkbox" id="onlySeriesCheck" />
+          <span>シリーズのみ表示</span>
+        </label>
+        <label class="checkbox-row">
+          <input type="checkbox" id="onlyWithHighlightsCheck" />
+          <span>ハイライトありのみ</span>
+        </label>
+      </div>
+    </aside>
+
+    <main class="main-content">
+      <!-- 本棚（シリーズ）ビュー -->
+      <section id="shelfView" class="view-section">
+        <div class="toolbar">
+          <div class="toolbar-search">
+            <input
+              type="search"
+              id="shelfSearchInput"
+              class="input"
+              placeholder="タイトル・著者・シリーズ名で検索..."
+            />
+          </div>
+          <div class="toolbar-controls">
+            <label class="select-wrap">
+              <span>並び替え:</span>
+              <select id="shelfSortSelect" class="select">
+                <option value="seriesName">シリーズ名</option>
+                <option value="bookCount">冊数順</option>
+                <option value="highlightCount">ハイライト数順</option>
+                <option value="syncedAt">同期日時順</option>
+              </select>
+            </label>
+            <button type="button" class="btn btn-small btn-ghost" id="expandAllBtn">すべて展開</button>
+            <button type="button" class="btn btn-small btn-ghost" id="collapseAllBtn">すべて折畳</button>
+          </div>
+        </div>
+
+        <div class="bulk-bar hidden" id="bulkBar">
+          <span class="bulk-count" id="bulkSelectedCount">0 冊選択中</span>
+          <div class="bulk-actions">
+            <button type="button" class="btn btn-small btn-secondary" id="bulkMergeSeriesBtn">選択本をシリーズにまとめる</button>
+            <button type="button" class="btn btn-small btn-secondary" id="bulkAddTagBtn">タグを一括追加</button>
+            <button type="button" class="btn btn-small btn-ghost" id="bulkClearBtn">選択解除</button>
+          </div>
+        </div>
+
+        <div id="shelfListContainer" class="shelf-list"></div>
+      </section>
+
+      <!-- ハイライト一覧ビュー -->
+      <section id="highlightsView" class="view-section hidden">
+        <div class="toolbar">
+          <div class="toolbar-search">
+            <input
+              type="search"
+              id="highlightSearchInput"
+              class="input"
+              placeholder="ハイライト本文・メモ・書籍名で検索..."
+            />
+          </div>
+          <div class="toolbar-controls">
+            <select id="highlightBookSelect" class="select">
+              <option value="">すべての書籍</option>
+            </select>
+            <select id="highlightColorSelect" class="select">
+              <option value="">すべての色</option>
+              <option value="yellow">黄</option>
+              <option value="blue">青</option>
+              <option value="pink">ピンク</option>
+              <option value="orange">橙</option>
+            </select>
+            <button type="button" class="btn btn-small btn-secondary" id="copyAllMdBtn">
+              表示中を Markdown コピー
+            </button>
+          </div>
+        </div>
+
+        <div id="highlightsMetaInfo" class="highlights-meta-info"></div>
+        <div id="highlightsListContainer" class="highlights-list"></div>
+      </section>
+    </main>
+  </div>
+
+  <!-- 汎用入力ダイアログ -->
+  <dialog id="inputDialog" class="modal-dialog">
+    <form method="dialog" class="modal-form" id="inputDialogForm">
+      <h3 class="modal-title" id="inputDialogTitle">入力</h3>
+      <p class="modal-desc" id="inputDialogDesc"></p>
+      <input
+        type="text"
+        id="inputDialogField"
+        class="input modal-input"
+        list="inputDialogSuggestions"
+        autocomplete="off"
+      />
+      <datalist id="inputDialogSuggestions"></datalist>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-ghost" id="inputDialogCancel">キャンセル</button>
+        <button type="submit" class="btn btn-primary" id="inputDialogOk">決定</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- シリーズ＆巻数編集ダイアログ -->
+  <dialog id="seriesEditDialog" class="modal-dialog">
+    <form method="dialog" class="modal-form" id="seriesEditForm">
+      <h3 class="modal-title" id="seriesEditTitle">シリーズ・巻数を編集</h3>
+      <p class="modal-desc" id="seriesEditBookName"></p>
+      <div class="modal-field-group">
+        <label class="modal-label" for="seriesEditSeriesField">シリーズ名（/ で階層指定可）</label>
+        <input
+          type="text"
+          id="seriesEditSeriesField"
+          class="input modal-input"
+          list="seriesEditSuggestions"
+          placeholder="例: 漫画/ファンタジー/作品名"
+          autocomplete="off"
+        />
+        <datalist id="seriesEditSuggestions"></datalist>
+      </div>
+      <div class="modal-field-group">
+        <label class="modal-label" for="seriesEditVolumeField">巻数（任意）</label>
+        <input
+          type="text"
+          id="seriesEditVolumeField"
+          class="input modal-input"
+          placeholder="例: 1, 2.5, 第3巻, 上, 外伝（空欄で自動判定）"
+          autocomplete="off"
+        />
+        <p class="modal-hint" id="seriesEditVolumeHint"></p>
+      </div>
+      <div class="modal-actions modal-actions-split">
+        <button type="button" class="btn btn-ghost" id="seriesEditResetBtn">自動判定に戻す</button>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-ghost" id="seriesEditCancelBtn">キャンセル</button>
+          <button type="submit" class="btn btn-primary" id="seriesEditOkBtn">保存</button>
+        </div>
+      </div>
+    </form>
+  </dialog>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>

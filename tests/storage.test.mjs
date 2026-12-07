@@ -1,0 +1,261 @@
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import { createStorage } from "../lib/storage.js";
+
+function createMockStorageArea() {
+  const store = new Map();
+  return {
+    async get(keys) {
+      const result = {};
+      for (const key of keys) {
+        if (store.has(key)) {
+          result[key] = structuredClone(store.get(key));
+        }
+      }
+      return result;
+    },
+    async set(obj) {
+      for (const [k, v] of Object.entries(obj)) {
+        store.set(k, structuredClone(v));
+      }
+    },
+    async remove(keys) {
+      const list = Array.isArray(keys) ? keys : [keys];
+      for (const k of list) {
+        store.delete(k);
+      }
+    },
+  };
+}
+
+describe("storage", () => {
+  it("preserves userMeta tags and customSeries across book and highlight re-syncs", async () => {
+    const storage = createStorage(createMockStorageArea());
+
+    await storage.mergeSyncedBooks(
+      [
+        {
+          asin: "B001",
+          title: "テスト技術書 (1)",
+          authors: ["著者A"],
+          coverUrl: "https://example.com/cover1.jpg",
+          lastAnnotatedDate: "2026-10-01",
+        },
+      ],
+      "notebook"
+    );
+
+    await storage.updateBookMeta("B001", {
+      tags: ["技術書", "再読"],
+      customSeries: "マイ特別シリーズ",
+    });
+
+    // 再同期でタイトル更新・一部空フィールドが来ても userMeta と既存有効値が壊れないこと
+    await storage.mergeSyncedBooks(
+      [
+        {
+          asin: "B001",
+          title: "テスト技術書 (1) (改訂版)",
+          authors: [],
+          coverUrl: "",
+        },
+      ],
+      "library"
+    );
+
+    await storage.mergeSyncedHighlights({
+      B001: [{ id: "h1", text: "重要な引用", note: "メモ", location: "位置No. 10", color: "yellow" }],
+    });
+
+    const state = await storage.loadAllState();
+    assert.deepEqual(state.userMeta.B001.tags, ["技術書", "再読", "著者/著者A"]);
+    assert.equal(state.userMeta.B001.customSeries, "マイ特別シリーズ");
+    assert.deepEqual(state.books.B001.authors, ["著者A"]);
+    assert.equal(state.books.B001.coverUrl, "https://example.com/cover1.jpg");
+    assert.equal(state.books.B001.sources.notebook, true);
+    assert.equal(state.books.B001.sources.library, true);
+    assert.equal(state.highlights.B001.length, 1);
+  });
+
+  it("supports bulk tag operations and JSON backup/restore", async () => {
+    const storage = createStorage(createMockStorageArea());
+
+    await storage.mergeSyncedBooks(
+      [
+        { asin: "B010", title: "作品A (1)" },
+        { asin: "B011", title: "作品A (2)" },
+      ],
+      "library"
+    );
+
+    await storage.bulkAddTag(["B010", "B011"], "漫画");
+    await storage.bulkRemoveTag(["B010"], "漫画");
+
+    let state = await storage.loadAllState();
+    assert.equal(state.userMeta.B010, undefined);
+    assert.deepEqual(state.userMeta.B011.tags, ["漫画"]);
+
+    const backup = await storage.exportBackup({ includeLibraryData: true });
+    await storage.clearAllData();
+
+    state = await storage.loadAllState();
+    assert.equal(Object.keys(state.books).length, 0);
+
+    await storage.importBackup(backup, { mode: "restore_all" });
+    state = await storage.loadAllState();
+    assert.equal(Object.keys(state.books).length, 2);
+    assert.deepEqual(state.userMeta.B011.tags, ["漫画"]);
+
+    // merge_meta mode merges tags without overwriting existing ones
+    await storage.importBackup(
+      { userMeta: { B011: { tags: ["完結"], customSeries: null } } },
+      { mode: "merge_meta" }
+    );
+    state = await storage.loadAllState();
+    assert.deepEqual(state.userMeta.B011.tags, ["漫画", "完結"]);
+  });
+
+  it("normalizes hierarchical tags/series and renames series prefixes in bulk", async () => {
+    const storage = createStorage(createMockStorageArea());
+
+    await storage.mergeSyncedBooks(
+      [
+        { asin: "B100", title: "作品X (1)" },
+        { asin: "B101", title: "作品Y (1)" },
+        { asin: "B102", title: "作品Z" },
+      ],
+      "library"
+    );
+
+    await storage.bulkAddTag(["B100"], " 技術 ／ 設計 / DDD ");
+    await storage.bulkSetCustomSeries(["B100"], "技術書/設計/DDD");
+    await storage.bulkSetCustomSeries(["B101"], "技術書/実装");
+    await storage.bulkSetCustomSeries(["B102"], "技術書庫/その他");
+
+    await storage.bulkRenameSeriesPrefix("技術書", "Tech");
+
+    const state = await storage.loadAllState();
+    assert.deepEqual(state.userMeta.B100.tags, ["技術/設計/DDD"]);
+    assert.equal(state.userMeta.B100.customSeries, "Tech/設計/DDD");
+    assert.equal(state.userMeta.B101.customSeries, "Tech/実装");
+    assert.equal(state.userMeta.B102.customSeries, "技術書庫/その他");
+  });
+
+  it("auto-tags authors, respects suppressedAutoTags across re-sync, and persists customVolume", async () => {
+    const area = createMockStorageArea();
+    const storage = createStorage(area);
+
+    await storage.mergeSyncedBooks(
+      [
+        {
+          asin: "B200",
+          title: "外伝エピソード",
+          authors: ["蒼井 レン", "共著者 B"],
+        },
+      ],
+      "notebook"
+    );
+
+    let state = await storage.loadAllState();
+    assert.deepEqual(state.userMeta.B200.tags, ["著者/蒼井 レン", "著者/共著者 B"]);
+
+    // 巻数・シリーズ設定 + 著者タグの1つを削除（抑止リストに追加）
+    await storage.updateBookMeta("B200", {
+      customSeries: "風のアルケミスト",
+      customVolume: 0,
+      customVolumeLabel: "0巻",
+      tags: ["著者/蒼井 レン"],
+      suppressedAutoTags: ["著者/共著者 B"],
+    });
+
+    // 再同期しても抑止した著者タグが復活しないこと
+    await storage.mergeSyncedBooks(
+      [{ asin: "B200", title: "外伝エピソード", authors: ["蒼井 レン", "共著者 B"] }],
+      "library"
+    );
+
+    state = await storage.loadAllState();
+    assert.deepEqual(state.userMeta.B200.tags, ["著者/蒼井 レン"]);
+    assert.deepEqual(state.userMeta.B200.suppressedAutoTags, ["著者/共著者 B"]);
+    assert.equal(state.userMeta.B200.customVolume, 0);
+    assert.equal(state.userMeta.B200.customVolumeLabel, "0巻");
+
+    // 手動で再追加したら suppressedAutoTags から外れること
+    await storage.updateBookMeta("B200", {
+      tags: ["著者/蒼井 レン", "著者/共著者 B"],
+    });
+    state = await storage.loadAllState();
+    assert.deepEqual(state.userMeta.B200.suppressedAutoTags, []);
+
+    // バックアップ・復元で customVolume も往復すること
+    const backup = await storage.exportBackup({ includeLibraryData: true });
+    await storage.clearAllData();
+    await storage.importBackup(backup, { mode: "restore_all" });
+    state = await storage.loadAllState();
+    assert.equal(state.userMeta.B200.customVolume, 0);
+    assert.equal(state.userMeta.B200.customVolumeLabel, "0巻");
+  });
+
+  it("backfills author tags for pre-existing books via syncAuthorTagsForAllBooks", async () => {
+    const area = createMockStorageArea();
+    await area.set({
+      sl_books: {
+        B300: { asin: "B300", title: "既存本", authors: ["既存 著者"] },
+      },
+      sl_userMeta: {
+        B300: { tags: ["技術"], customSeries: null, memo: "" },
+      },
+    });
+
+    const storage = createStorage(area);
+    await storage.syncAuthorTagsForAllBooks();
+    const state = await storage.loadAllState();
+    assert.deepEqual(state.userMeta.B300.tags, ["技術", "著者/既存 著者"]);
+  });
+
+  it("bulk-renames hierarchical tag prefixes, deduplicates, and suppresses renamed auto-author tags", async () => {
+    const area = createMockStorageArea();
+    const storage = createStorage(area);
+
+    await storage.mergeSyncedBooks(
+      [
+        { asin: "B400", title: "設計書", authors: ["蒼井 レン"] },
+        { asin: "B401", title: "技術書入門", authors: [] },
+      ],
+      "library"
+    );
+
+    await storage.updateBookMeta("B400", {
+      tags: ["著者/蒼井 レン", "技術", "技術/設計", "Tech/設計"],
+    });
+    await storage.updateBookMeta("B401", {
+      tags: ["技術書/設計"],
+    });
+
+    // 空の newPrefix は無視されること
+    const ignored = await storage.bulkRenameTagPrefix("技術", "  ");
+    assert.equal(ignored, null);
+
+    // 親プレフィックス "技術" -> "Tech"（境界外の "技術書/設計" は変更されない＆"Tech/設計" 重複排除）
+    await storage.bulkRenameTagPrefix("技術", "Tech");
+
+    let state = await storage.loadAllState();
+    assert.deepEqual(state.userMeta.B400.tags, ["著者/蒼井 レン", "Tech", "Tech/設計"]);
+    assert.deepEqual(state.userMeta.B401.tags, ["技術書/設計"]);
+
+    // 自動著者タグ "著者/蒼井 レン" をリネームしたら suppressedAutoTags に旧タグが記録され再同期で復活しないこと
+    await storage.bulkRenameTagPrefix("著者/蒼井 レン", "お気に入り著者/蒼井 レン");
+    await storage.mergeSyncedBooks(
+      [{ asin: "B400", title: "設計書", authors: ["蒼井 レン"] }],
+      "notebook"
+    );
+
+    state = await storage.loadAllState();
+    assert.deepEqual(state.userMeta.B400.tags, [
+      "お気に入り著者/蒼井 レン",
+      "Tech",
+      "Tech/設計",
+    ]);
+    assert.deepEqual(state.userMeta.B400.suppressedAutoTags, ["著者/蒼井 レン"]);
+  });
+});

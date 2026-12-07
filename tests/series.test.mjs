@@ -1,0 +1,165 @@
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import {
+  getEffectiveSeriesName,
+  getEffectiveVolume,
+  groupBooksBySeries,
+  makeSeriesKey,
+  normalizeText,
+  parseManualVolumeInput,
+  parseSeriesInfo,
+} from "../lib/series.js";
+
+describe("normalizeText", () => {
+  it("normalizes full-width characters and extra spaces", () => {
+    assert.equal(normalizeText("　Ｖｏｌ．１０　（テスト）　"), "Vol.10 (テスト)");
+  });
+});
+
+describe("parseSeriesInfo", () => {
+  it("strips leading promo tags and trailing label brackets while extracting volume", () => {
+    const res = parseSeriesInfo("【期間限定無料】サンプル漫画 (1) (ジャンプコミックスDIGITAL)");
+    assert.equal(res.autoSeries, "サンプル漫画");
+    assert.equal(res.volume, 1);
+    assert.equal(res.volumeLabel, "1巻");
+  });
+
+  it("handles full-width parentheses and digits", () => {
+    const res = parseSeriesInfo("サンプル漫画（２） （少年星雲コミックス）");
+    assert.equal(res.autoSeries, "サンプル漫画");
+    assert.equal(res.volume, 2);
+  });
+
+  it("handles 第N巻 format", () => {
+    const res = parseSeriesInfo("星海戦記 第12巻 (角川文庫)");
+    assert.equal(res.autoSeries, "星海戦記");
+    assert.equal(res.volume, 12);
+    assert.equal(res.volumeLabel, "第12巻");
+  });
+
+  it("handles Vol.N format", () => {
+    const res = parseSeriesInfo("TypeScript入門 Vol.3");
+    assert.equal(res.autoSeries, "TypeScript入門");
+    assert.equal(res.volume, 3);
+    assert.equal(res.volumeLabel, "Vol.3");
+  });
+
+  it("handles 上/中/下 and 前編/後編", () => {
+    const upper = parseSeriesInfo("歴史物語 上 (岩波文庫)");
+    const lower = parseSeriesInfo("歴史物語 (下)");
+    assert.equal(upper.autoSeries, "歴史物語");
+    assert.equal(upper.volume, 1);
+    assert.equal(upper.volumeLabel, "上");
+    assert.equal(lower.autoSeries, "歴史物語");
+    assert.equal(lower.volume, 3);
+    assert.equal(lower.volumeLabel, "下");
+  });
+
+  it("does not misclassify 4-digit years like 2025 as volume numbers", () => {
+    const res = parseSeriesInfo("設計の記録 2025");
+    assert.equal(res.autoSeries, "設計の記録 2025");
+    assert.equal(res.volume, null);
+    assert.equal(res.volumeLabel, null);
+  });
+});
+
+describe("groupBooksBySeries", () => {
+  it("groups volumes, respects customSeries, and sorts volumes ascending", () => {
+    const books = [
+      {
+        asin: "B3",
+        title: "風のアルケミスト 第3巻",
+        autoSeries: "風のアルケミスト",
+        volume: 3,
+      },
+      {
+        asin: "B1",
+        title: "風のアルケミスト (1)",
+        autoSeries: "風のアルケミスト",
+        volume: 1,
+      },
+      {
+        asin: "B_EXTRA",
+        title: "アルケミスト外伝",
+        autoSeries: "アルケミスト外伝",
+        volume: null,
+      },
+    ];
+
+    const userMeta = {
+      B_EXTRA: { tags: [], customSeries: "風のアルケミスト" },
+    };
+
+    const highlights = {
+      B1: [{ id: "h1" }],
+      B3: [{ id: "h2" }, { id: "h3" }],
+    };
+
+    assert.equal(getEffectiveSeriesName(books[2], userMeta.B_EXTRA), "風のアルケミスト");
+
+    const groups = groupBooksBySeries(books, userMeta, highlights);
+    assert.equal(groups.length, 1);
+    assert.equal(groups[0].isSeries, true);
+    assert.equal(groups[0].hasCustomSeries, true);
+    assert.equal(groups[0].totalHighlights, 3);
+    assert.deepEqual(
+      groups[0].books.map((b) => b.asin),
+      ["B1", "B3", "B_EXTRA"]
+    );
+  });
+
+  it("keeps hierarchy segments distinct in makeSeriesKey and exposes leaf/parent metadata", () => {
+    assert.notEqual(makeSeriesKey("a/bc"), makeSeriesKey("ab/c"));
+    assert.equal(makeSeriesKey(" 技術書 ／ 設計 "), "技術書/設計");
+
+    const groups = groupBooksBySeries(
+      [{ asin: "B10", title: "設計入門", autoSeries: "設計入門", volume: null }],
+      { B10: { tags: [], customSeries: "技術書 ／ 設計 / 基礎" } },
+      {}
+    );
+    assert.equal(groups[0].name, "技術書/設計/基礎");
+    assert.equal(groups[0].leafName, "基礎");
+    assert.equal(groups[0].parentPath, "技術書/設計");
+    assert.deepEqual(groups[0].segments, ["技術書", "設計", "基礎"]);
+  });
+
+  it("sorts books using manual customVolume override when present", () => {
+    const books = [
+      { asin: "B1", title: "シリーズ (1)", autoSeries: "シリーズ", volume: 1, volumeLabel: "1巻" },
+      { asin: "B2", title: "シリーズ (2)", autoSeries: "シリーズ", volume: 2, volumeLabel: "2巻" },
+      { asin: "B_PRE", title: "シリーズ 第0話", autoSeries: "シリーズ", volume: null, volumeLabel: null },
+    ];
+    const userMeta = {
+      B_PRE: { customSeries: "シリーズ", customVolume: 0, customVolumeLabel: "0巻" },
+      B1: { customVolume: 10, customVolumeLabel: "10巻" },
+    };
+
+    const groups = groupBooksBySeries(books, userMeta, {});
+    assert.deepEqual(
+      groups[0].books.map((b) => b.asin),
+      ["B_PRE", "B2", "B1"]
+    );
+  });
+});
+
+describe("parseManualVolumeInput & getEffectiveVolume", () => {
+  it("parses numeric, formatted, kanji, and free-text volume inputs", () => {
+    assert.deepEqual(parseManualVolumeInput("２．５"), { volume: 2.5, volumeLabel: "2.5巻" });
+    assert.deepEqual(parseManualVolumeInput("第4巻"), { volume: 4, volumeLabel: "第4巻" });
+    assert.deepEqual(parseManualVolumeInput("vol.7"), { volume: 7, volumeLabel: "Vol.7" });
+    assert.deepEqual(parseManualVolumeInput("下巻"), { volume: 3, volumeLabel: "下巻" });
+    assert.deepEqual(parseManualVolumeInput("外伝"), { volume: null, volumeLabel: "外伝" });
+    assert.deepEqual(parseManualVolumeInput(""), { volume: null, volumeLabel: null });
+
+    const book = { volume: 1, volumeLabel: "1巻" };
+    assert.deepEqual(getEffectiveVolume(book, undefined), {
+      volume: 1,
+      volumeLabel: "1巻",
+      isCustomVolume: false,
+    });
+    assert.deepEqual(
+      getEffectiveVolume(book, { customVolume: 5, customVolumeLabel: "第5巻" }),
+      { volume: 5, volumeLabel: "第5巻", isCustomVolume: true }
+    );
+  });
+});

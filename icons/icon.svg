@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="ShelfLayer icon">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#1e3a8a" />
+      <stop offset="100%" stop-color="#2563eb" />
+    </linearGradient>
+    <linearGradient id="bookmarkGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#fcd34d" />
+      <stop offset="100%" stop-color="#f59e0b" />
+    </linearGradient>
+  </defs>
+
+  <!-- 角丸スクエア背景 -->
+  <rect x="16" y="16" width="480" height="480" rx="108" fill="url(#bgGrad)" />
+
+  <!-- 右上のハイライトカラーしおりリボン（下端V字カット） -->
+  <path
+    d="M340 60 H420 V228 L380 194 L340 228 Z"
+    fill="url(#bookmarkGrad)"
+  />
+
+  <!-- 3層の棚板・本レイヤー（下から上へ手前に重なる階層表現） -->
+  <rect x="92" y="336" width="328" height="68" rx="22" fill="#93c5fd" />
+  <rect x="92" y="244" width="292" height="68" rx="22" fill="#dbeafe" />
+  <rect x="92" y="152" width="224" height="68" rx="22" fill="#ffffff" />
+</svg>

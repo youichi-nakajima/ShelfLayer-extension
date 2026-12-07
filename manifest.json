@@ -1,0 +1,57 @@
+{
+  "manifest_version": 3,
+  "name": "ShelfLayer - Kindle Shelf, Tags & Highlights",
+  "version": "0.1.0",
+  "description": "Kindle のシリーズまとめ・タグ管理・ハイライト一覧を1つでこなす専用タブ拡張機能",
+  "permissions": [
+    "storage",
+    "unlimitedStorage",
+    "tabs",
+    "scripting"
+  ],
+  "host_permissions": [
+    "https://read.amazon.co.jp/*"
+  ],
+  "icons": {
+    "16": "icons/icon-16.png",
+    "32": "icons/icon-32.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  },
+  "action": {
+    "default_title": "ShelfLayer を開く",
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "32": "icons/icon-32.png",
+      "48": "icons/icon-48.png",
+      "128": "icons/icon-128.png"
+    }
+  },
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://read.amazon.co.jp/notebook*"
+      ],
+      "js": [
+        "content/kindle-selectors.js",
+        "content/notebook-collector.js"
+      ],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://read.amazon.co.jp/kindle-library*",
+        "https://read.amazon.co.jp/"
+      ],
+      "js": [
+        "content/kindle-selectors.js",
+        "content/library-collector.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ]
+}
