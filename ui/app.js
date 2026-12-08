@@ -1762,7 +1762,7 @@ chrome.runtime.onMessage.addListener((msg) => {
         let summary =
           msg.source === "notebook"
             ? `ハイライト同期完了（全 ${stats.totalBooks ?? 0} 冊 / 取得 ${stats.fetchedBooks ?? 0} / スキップ ${stats.skippedBooks ?? 0}）`
-            : `蔵書同期完了（${stats.totalBooks ?? 0} 冊）`;
+            : `蔵書同期完了（${stats.totalBooks ?? 0} 冊${stats.method === "api" ? "・高速取得" : ""}）`;
         if (resolveResult?.resolvedCount > 0) {
           summary += ` / 日本語補完 ${resolveResult.resolvedCount} 冊`;
         }

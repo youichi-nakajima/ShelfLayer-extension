@@ -100,7 +100,7 @@
       coverImgCandidates: [
         "img",
       ],
-      asinPattern: /\b(B0[0-9A-Z]{8}|[0-9]{9}[0-9X])\b/,
+      asinPattern: /\b(B[0-9][0-9A-Z]{8}|[0-9]{9}[0-9X])\b/,
     },
   };
 })();

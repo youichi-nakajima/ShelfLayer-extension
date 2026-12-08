@@ -34,7 +34,7 @@ Amazon Kindle（`read.amazon.co.jp`）の **シリーズまとめ・タグ管理
 - **まずは試す場合**：画面右上の **「デモ読込」** を押すと、サンプルデータでシリーズまとめ・タグ管理・ハイライト検索を体験できます。
 - **Kindle と同期する場合**：
   1. Chrome で `https://read.amazon.co.jp/` にログインしておきます。
-  2. ShelfLayer 上部の **「ハイライト同期」**（`/notebook` から書籍＋ハイライトを差分取得）または **「蔵書同期」**（`/kindle-library` を自動スクロールして全蔵書を取得）をクリックします。
+  2. ShelfLayer 上部の **「ハイライト同期」**（`/notebook` から書籍＋ハイライトを差分取得）または **「蔵書同期」**（`/kindle-library/search` API で全蔵書を高速取得し、失敗時は自動スクロールにフォールバック）をクリックします。
   3. Kindle 側の仕様で `... (Japanese Edition)` のようなローマ字タイトルが取得された場合は、日本語タイトル優先でマージしつつ Amazon.co.jp から日本語タイトルの自動補完を試みます（上部の **「日本語タイトル補完」** ボタンからの再実行や、各書籍の **「タイトル・シリーズ編集」** からの手動変更も可能です）。
 - **バックアップ**：右上の **「JSON書き出し」** / **「JSON読み込み」** で、タグ・手動シリーズ・同期データを JSON ファイルとして保存・復元できます。
 - **ダブルクリック操作**：
@@ -56,7 +56,7 @@ DOM セレクタはすべて [content/kindle-selectors.js](content/kindle-select
 Node.js（v20+ 推奨）で単体テストを実行できます。
 
 ```bash
-node --test tests/hierarchy.test.mjs tests/series.test.mjs tests/storage.test.mjs tests/kindle-links.test.mjs tests/title-resolver.test.mjs
+node --test tests/hierarchy.test.mjs tests/series.test.mjs tests/storage.test.mjs tests/kindle-links.test.mjs tests/title-resolver.test.mjs tests/library-collector.test.mjs
 ```
 
 アイコン PNG（`icons/icon-16.png`, `32`, `48`, `128`）を再生成する場合は PowerShell で次を実行します。

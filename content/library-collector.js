@@ -5,6 +5,11 @@
   const S = window.ShelfLayerSelectors;
   let cancelRequested = false;
 
+  const QUERY_SIZE = 50;
+  const MAX_API_PAGES = 500;
+  const API_PAGE_DELAY_MS = 120;
+  const RETRYABLE_HTTP_STATUSES = new Set([429, 500, 502, 503, 504]);
+
   function sleep(ms) {
     return new Promise((resolve) => setTimeout(resolve, ms));
   }
@@ -59,6 +64,173 @@
     return "";
   }
 
+  function mergeBookIntoMap(bookMap, book) {
+    if (!book?.asin) return 0;
+    const existing = bookMap.get(book.asin);
+    if (!existing) {
+      bookMap.set(book.asin, {
+        asin: book.asin,
+        title: book.title || book.asin,
+        authors: Array.isArray(book.authors) ? book.authors : [],
+        coverUrl: book.coverUrl || "",
+      });
+      return 1;
+    }
+    if ((!existing.title || existing.title === book.asin) && book.title) {
+      existing.title = book.title;
+    }
+    if (existing.authors.length === 0 && Array.isArray(book.authors) && book.authors.length > 0) {
+      existing.authors = book.authors;
+    }
+    if (!existing.coverUrl && book.coverUrl) {
+      existing.coverUrl = book.coverUrl;
+    }
+    return 0;
+  }
+
+  function normalizeApiAuthors(rawAuthors) {
+    const list = Array.isArray(rawAuthors)
+      ? rawAuthors
+      : typeof rawAuthors === "string"
+        ? [rawAuthors]
+        : [];
+    const seen = new Set();
+    const cleaned = [];
+
+    for (const raw of list) {
+      if (typeof raw !== "string") continue;
+      const trimmed = raw.replace(/^[:：\s]+|[:：\s]+$/g, "");
+      if (!trimmed) continue;
+
+      for (const segment of trimmed.split(/[:：]+/)) {
+        const normalized = segment
+          .replace(
+            /([\u3040-\u309F\u30A0-\u30FF\u3005\u30FC\u3400-\u4DBF\u4E00-\u9FFF])\s*,\s*([\u3040-\u309F\u30A0-\u30FF\u3005\u30FC\u3400-\u4DBF\u4E00-\u9FFF])/g,
+            "$1 $2"
+          )
+          .replace(/\s+/g, " ")
+          .trim();
+        if (!normalized || seen.has(normalized)) continue;
+        seen.add(normalized);
+        cleaned.push(normalized);
+      }
+    }
+
+    return cleaned;
+  }
+
+  function extractBookFromApiItem(item) {
+    const asin = String(item?.asin || "").trim();
+    if (!asin) return null;
+    const title = String(item?.title || "").trim() || asin;
+    const authors = normalizeApiAuthors(item?.authors);
+    const coverUrl = String(item?.productUrl || item?.coverUrl || "").trim();
+    return { asin, title, authors, coverUrl };
+  }
+
+  function sendProgress(payload) {
+    chrome.runtime.sendMessage({ type: "SYNC_PROGRESS", source: "library", ...payload }).catch(() => {});
+  }
+
+  async function fetchApiWithRetry(url) {
+    const options = {
+      credentials: "include",
+      headers: { Accept: "application/json, text/plain, */*" },
+    };
+    let res = await fetch(url, options);
+
+    if (RETRYABLE_HTTP_STATUSES.has(res.status)) {
+      await sleep(1000);
+      if (cancelRequested) {
+        throw new Error("SYNC_CANCELLED");
+      }
+      res = await fetch(url, options);
+    }
+
+    return res;
+  }
+
+  async function fetchLibraryViaApi() {
+    const bookMap = new Map();
+    const seenTokens = new Set();
+    let paginationToken = "";
+
+    for (let page = 0; page < MAX_API_PAGES; page += 1) {
+      if (cancelRequested) {
+        throw new Error("SYNC_CANCELLED");
+      }
+
+      const params = new URLSearchParams({
+        query: "",
+        libraryType: "BOOKS",
+        sortType: "recency",
+        querySize: String(QUERY_SIZE),
+      });
+      if (paginationToken) {
+        params.set("paginationToken", paginationToken);
+      }
+
+      const url = `/kindle-library/search?${params.toString()}`;
+      const res = await fetchApiWithRetry(url);
+
+      if ((res.redirected && res.url && res.url.includes("/ap/signin")) || res.status === 401) {
+        throw new Error("AUTH_REQUIRED");
+      }
+
+      if (!res.ok) {
+        if (page === 0 || bookMap.size === 0) {
+          throw new Error("API_UNAVAILABLE");
+        }
+        console.warn(`[ShelfLayer] API ページ ${page + 1} で HTTP ${res.status} が返ったため取得を終了します`);
+        break;
+      }
+
+      let data;
+      try {
+        data = await res.json();
+      } catch {
+        if (page === 0 || bookMap.size === 0) {
+          throw new Error("API_UNAVAILABLE");
+        }
+        console.warn(`[ShelfLayer] API ページ ${page + 1} の JSON 解析に失敗したため取得を終了します`);
+        break;
+      }
+
+      if (!data || !Array.isArray(data.itemsList)) {
+        if (page === 0 || bookMap.size === 0) {
+          throw new Error("API_UNAVAILABLE");
+        }
+        console.warn(`[ShelfLayer] API ページ ${page + 1} の応答形式が想定外のため取得を終了します`);
+        break;
+      }
+
+      for (const item of data.itemsList) {
+        const book = extractBookFromApiItem(item);
+        if (book) {
+          mergeBookIntoMap(bookMap, book);
+        }
+      }
+
+      const totalCount = typeof data.totalCount === "number" ? data.totalCount : null;
+      sendProgress({
+        current: bookMap.size,
+        total: totalCount,
+        title: `蔵書を高速取得中 (${bookMap.size} 冊検出)`,
+      });
+
+      const nextToken = typeof data.paginationToken === "string" ? data.paginationToken.trim() : "";
+      if (!nextToken || seenTokens.has(nextToken)) {
+        break;
+      }
+      seenTokens.add(nextToken);
+      paginationToken = nextToken;
+
+      await sleep(API_PAGE_DELAY_MS);
+    }
+
+    return Array.from(bookMap.values());
+  }
+
   function collectVisibleCards(bookMap) {
     const seenEls = new Set();
     let added = 0;
@@ -78,24 +250,17 @@
 
         if (!title && !coverUrl) continue;
 
-        const authors = authorRaw && authorRaw !== title
-          ? authorRaw.split(/[,、/]/).map((s) => s.trim()).filter(Boolean)
-          : [];
+        const authors =
+          authorRaw && authorRaw !== title
+            ? authorRaw.split(/[,、/]/).map((s) => s.trim()).filter(Boolean)
+            : [];
 
-        const existing = bookMap.get(asin);
-        if (!existing) {
-          bookMap.set(asin, {
-            asin,
-            title: title || asin,
-            authors,
-            coverUrl,
-          });
-          added += 1;
-        } else {
-          if (!existing.title || existing.title === asin) existing.title = title || existing.title;
-          if (existing.authors.length === 0 && authors.length > 0) existing.authors = authors;
-          if (!existing.coverUrl && coverUrl) existing.coverUrl = coverUrl;
-        }
+        added += mergeBookIntoMap(bookMap, {
+          asin,
+          title: title || asin,
+          authors,
+          coverUrl,
+        });
       }
     }
     return added;
@@ -111,8 +276,81 @@
     return document.scrollingElement || document.documentElement;
   }
 
-  function sendProgress(payload) {
-    chrome.runtime.sendMessage({ type: "SYNC_PROGRESS", source: "library", ...payload }).catch(() => {});
+  async function collectLibraryViaDomScroll() {
+    const bookMap = new Map();
+    const scroller = findScrollContainer();
+    const initialScrollTop = scroller.scrollTop;
+
+    collectVisibleCards(bookMap);
+    sendProgress({
+      current: bookMap.size,
+      total: null,
+      title: `${bookMap.size} 冊を検出中...`,
+    });
+
+    let stagnantSteps = 0;
+    let bottomStagnant = 0;
+    const MAX_STEPS = 2000;
+    const MAX_STAGNANT = 10;
+    const MAX_BOTTOM_STAGNANT = 6;
+
+    try {
+      for (let step = 0; step < MAX_STEPS; step += 1) {
+        if (cancelRequested) {
+          throw new Error("SYNC_CANCELLED");
+        }
+
+        const viewportHeight =
+          scroller === document.scrollingElement || scroller === document.documentElement
+            ? window.innerHeight
+            : scroller.clientHeight;
+        const delta = Math.max(400, Math.floor(viewportHeight * 0.75));
+        const prevTop = scroller.scrollTop;
+        scroller.scrollTop = prevTop + delta;
+
+        await sleep(600);
+        if (cancelRequested) {
+          throw new Error("SYNC_CANCELLED");
+        }
+
+        let added = collectVisibleCards(bookMap);
+
+        const reachedBottom =
+          scroller.scrollTop + viewportHeight >= scroller.scrollHeight - 20 ||
+          scroller.scrollTop === prevTop;
+
+        if (reachedBottom && added === 0) {
+          await sleep(1000);
+          if (cancelRequested) {
+            throw new Error("SYNC_CANCELLED");
+          }
+          added += collectVisibleCards(bookMap);
+        }
+
+        sendProgress({
+          current: bookMap.size,
+          total: null,
+          title: `蔵書スキャン中 (${bookMap.size} 冊検出)`,
+        });
+
+        if (added === 0) {
+          stagnantSteps += 1;
+          if (reachedBottom) {
+            bottomStagnant += 1;
+          }
+        } else {
+          stagnantSteps = 0;
+          bottomStagnant = 0;
+        }
+
+        if (reachedBottom && bottomStagnant >= MAX_BOTTOM_STAGNANT) break;
+        if (stagnantSteps >= MAX_STAGNANT) break;
+      }
+    } finally {
+      scroller.scrollTop = initialScrollTop;
+    }
+
+    return Array.from(bookMap.values());
   }
 
   async function runLibrarySync() {
@@ -129,66 +367,29 @@
         return;
       }
 
-      const bookMap = new Map();
-      const scroller = findScrollContainer();
-      const initialScrollTop = scroller.scrollTop;
+      let books = [];
+      let method = "api";
 
-      collectVisibleCards(bookMap);
-      sendProgress({
-        current: bookMap.size,
-        total: null,
-        title: `${bookMap.size} 冊を検出中...`,
-      });
-
-      let stagnantSteps = 0;
-      const MAX_STEPS = 60;
-      const MAX_STAGNANT = 4;
-
-      for (let step = 0; step < MAX_STEPS; step += 1) {
-        if (cancelRequested) {
-          chrome.runtime.sendMessage({
-            type: "SYNC_ERROR",
-            source: "library",
-            code: "CANCELLED",
-            message: "蔵書同期をキャンセルしました。",
-          });
-          return;
+      try {
+        books = await fetchLibraryViaApi();
+      } catch (err) {
+        if (err?.message === "AUTH_REQUIRED" || err?.message === "SYNC_CANCELLED") {
+          throw err;
         }
-
-        const viewportHeight =
-          scroller === document.scrollingElement || scroller === document.documentElement
-            ? window.innerHeight
-            : scroller.clientHeight;
-        const delta = Math.max(400, Math.floor(viewportHeight * 0.75));
-        const prevTop = scroller.scrollTop;
-        scroller.scrollTop = prevTop + delta;
-
-        await sleep(500);
-
-        const added = collectVisibleCards(bookMap);
-        sendProgress({
-          current: bookMap.size,
-          total: null,
-          title: `蔵書スキャン中 (${bookMap.size} 冊検出)`,
-        });
-
-        const reachedBottom =
-          scroller.scrollTop + viewportHeight >= scroller.scrollHeight - 20 ||
-          scroller.scrollTop === prevTop;
-
-        if (added === 0) {
-          stagnantSteps += 1;
-        } else {
-          stagnantSteps = 0;
-        }
-
-        if (reachedBottom && stagnantSteps >= 2) break;
-        if (stagnantSteps >= MAX_STAGNANT) break;
+        console.warn("[ShelfLayer] API 取得に失敗したため DOM スクロール方式へ切り替えます:", err);
+        books = [];
       }
 
-      scroller.scrollTop = initialScrollTop;
+      if (books.length === 0) {
+        method = "dom";
+        sendProgress({
+          current: 0,
+          total: null,
+          title: "DOM スクロール方式で蔵書をスキャン中...",
+        });
+        books = await collectLibraryViaDomScroll();
+      }
 
-      const books = Array.from(bookMap.values());
       if (books.length === 0) {
         chrome.runtime.sendMessage({
           type: "SYNC_ERROR",
@@ -206,14 +407,28 @@
         books,
         stats: {
           totalBooks: books.length,
+          method,
         },
       });
     } catch (err) {
+      const code =
+        err?.message === "AUTH_REQUIRED"
+          ? "AUTH_REQUIRED"
+          : err?.message === "SYNC_CANCELLED"
+            ? "CANCELLED"
+            : "UNEXPECTED_ERROR";
+      const message =
+        code === "AUTH_REQUIRED"
+          ? "Kindle のログインセッションが切れています。ログインし直してから同期してください。"
+          : code === "CANCELLED"
+            ? "蔵書同期をキャンセルしました。"
+            : `蔵書同期中にエラーが発生しました: ${err?.message || err}`;
+
       chrome.runtime.sendMessage({
         type: "SYNC_ERROR",
         source: "library",
-        code: "UNEXPECTED_ERROR",
-        message: `蔵書同期中にエラーが発生しました: ${err?.message || err}`,
+        code,
+        message,
       });
     }
   }
