@@ -315,4 +315,54 @@ describe("storage", () => {
     state = await storage.loadAllState();
     assert.equal(state.userMeta.B501.customTitle, "マージ後タイトル");
   });
+
+  it("distinguishes blank customSeries ('') from unset (null) across updates, bulk ops, prefix rename, and backup", async () => {
+    const storage = createStorage(createMockStorageArea());
+
+    await storage.mergeSyncedBooks(
+      [
+        { asin: "B600", title: "シリーズ作品 (1)" },
+        { asin: "B601", title: "技術書シリーズ (1)" },
+      ],
+      "library"
+    );
+
+    // updateBookMeta で customSeries: "" を設定すると削除されず保持されること
+    await storage.updateBookMeta("B600", { customSeries: "" });
+    let state = await storage.loadAllState();
+    assert.equal(state.userMeta.B600.customSeries, "");
+
+    // bulkSetCustomSeries で "" を設定しても "" のまま保持されること
+    await storage.bulkSetCustomSeries(["B601"], "   ");
+    state = await storage.loadAllState();
+    assert.equal(state.userMeta.B601.customSeries, "");
+
+    // バックアップ復元 (restore_all / merge_meta) でも "" が維持されること
+    const backup = await storage.exportBackup({ includeLibraryData: true });
+    await storage.clearAllData();
+    await storage.importBackup(backup, { mode: "restore_all" });
+    state = await storage.loadAllState();
+    assert.equal(state.userMeta.B600.customSeries, "");
+
+    await storage.updateBookMeta("B600", { customSeries: "一時シリーズ" });
+    await storage.importBackup(
+      { userMeta: { B600: { customSeries: "" } } },
+      { mode: "merge_meta" }
+    );
+    state = await storage.loadAllState();
+    assert.equal(state.userMeta.B600.customSeries, "");
+
+    // null に戻すと空の userMeta エントリが削除されること（自動判定に復帰）
+    await storage.updateBookMeta("B600", { customSeries: null });
+    await storage.bulkSetCustomSeries(["B601"], null);
+    state = await storage.loadAllState();
+    assert.equal(state.userMeta.B600, undefined);
+    assert.equal(state.userMeta.B601, undefined);
+
+    // bulkRenameSeriesPrefix でプレフィックス全体を空にすると ""（シリーズなし）になること
+    await storage.bulkSetCustomSeries(["B601"], "技術書");
+    await storage.bulkRenameSeriesPrefix("技術書", "");
+    state = await storage.loadAllState();
+    assert.equal(state.userMeta.B601.customSeries, "");
+  });
 });

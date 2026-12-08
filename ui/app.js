@@ -46,6 +46,7 @@ const state = {
 
   activeView: "shelf",
   selectedSeriesPrefix: null,
+  noSeriesOnly: false,
   selectedTags: new Set(),
   untaggedOnly: false,
   onlySeries: false,
@@ -141,14 +142,14 @@ const els = {
 
 let toastTimer = null;
 
-function showToast(message, isError = false) {
+function showToast(message, isError = false, durationMs = 4000) {
   els.toast.textContent = message;
   els.toast.classList.toggle("error", isError);
   els.toast.classList.remove("hidden");
   if (toastTimer) clearTimeout(toastTimer);
   toastTimer = setTimeout(() => {
     els.toast.classList.add("hidden");
-  }, 4000);
+  }, durationMs);
 }
 
 function collectTagSuggestions() {
@@ -232,11 +233,15 @@ function openSeriesEditDialog(book, meta) {
   return new Promise((resolve) => {
     const syncedTitle = (book.title || book.asin || "").trim();
     const displayTitle = getEffectiveTitle(book, meta);
+    const initialSeriesValue =
+      typeof meta?.customSeries === "string"
+        ? meta.customSeries
+        : getEffectiveSeriesName(book, meta);
 
     els.seriesEditBookName.textContent = displayTitle;
     els.seriesEditTitleField.value = meta?.customTitle || book.title || "";
     els.seriesEditTitleHint.textContent = `同期タイトル: ${syncedTitle}`;
-    els.seriesEditSeriesField.value = meta?.customSeries || book.autoSeries || "";
+    els.seriesEditSeriesField.value = initialSeriesValue;
 
     const manualVolValue =
       meta?.customVolumeLabel ||
@@ -265,12 +270,24 @@ function openSeriesEditDialog(book, meta) {
       const rawTitle = els.seriesEditTitleField.value.trim();
       const customTitle = rawTitle && rawTitle !== (book.title || "").trim() ? rawTitle : null;
       const seriesNormalized = normalizeHierarchyPath(els.seriesEditSeriesField.value);
+      const initialSeriesNormalized = normalizeHierarchyPath(initialSeriesValue);
+      let customSeries;
+      if (seriesNormalized === "") {
+        customSeries = "";
+      } else if (
+        typeof meta?.customSeries !== "string" &&
+        seriesNormalized === initialSeriesNormalized
+      ) {
+        customSeries = null;
+      } else {
+        customSeries = seriesNormalized;
+      }
       const parsedVol = parseManualVolumeInput(els.seriesEditVolumeField.value);
       cleanup();
       els.seriesEditDialog.close();
       resolve({
         customTitle,
-        customSeries: seriesNormalized || null,
+        customSeries,
         customVolume: parsedVol.volume,
         customVolumeLabel: parsedVol.volumeLabel,
       });
@@ -330,8 +347,11 @@ function bookMatchesTagFilter(asin) {
 }
 
 function bookMatchesSeriesFilter(book) {
-  if (!state.selectedSeriesPrefix) return true;
   const effective = getEffectiveSeriesName(book, state.userMeta[book.asin]);
+  if (state.noSeriesOnly) {
+    return effective === "";
+  }
+  if (!state.selectedSeriesPrefix) return true;
   return matchesHierarchyPrefix(effective, state.selectedSeriesPrefix);
 }
 
@@ -502,20 +522,26 @@ function renderTreeNodes(
 
 function renderSidebarSeriesTree() {
   const entries = [];
+  let noSeriesCount = 0;
   for (const book of getAllBooksArray()) {
     const effective = getEffectiveSeriesName(book, state.userMeta[book.asin]);
     if (effective) {
       entries.push({ path: effective, itemId: book.asin });
+    } else {
+      noSeriesCount += 1;
     }
   }
 
-  els.clearSeriesFilterBtn.classList.toggle("hidden", !state.selectedSeriesPrefix);
+  els.clearSeriesFilterBtn.classList.toggle(
+    "hidden",
+    !state.selectedSeriesPrefix && !state.noSeriesOnly
+  );
 
   const container = els.seriesTreeList;
   container.replaceChildren();
 
   const tree = buildHierarchyTree(entries);
-  if (tree.length === 0) {
+  if (tree.length === 0 && noSeriesCount === 0 && !state.noSeriesOnly) {
     const emptyMsg = document.createElement("p");
     emptyMsg.className = "tree-empty";
     emptyMsg.textContent = "シリーズはまだありません";
@@ -523,15 +549,44 @@ function renderSidebarSeriesTree() {
     return;
   }
 
+  if (noSeriesCount > 0 || state.noSeriesOnly) {
+    const noSeriesRow = document.createElement("div");
+    noSeriesRow.className = "tree-row";
+    noSeriesRow.style.setProperty("--depth", "1");
+
+    const spacer = document.createElement("span");
+    spacer.className = "tree-caret-spacer";
+    const noSeriesBtn = document.createElement("button");
+    noSeriesBtn.type = "button";
+    noSeriesBtn.className = `tree-label-btn${state.noSeriesOnly ? " active" : ""}`;
+    const noSeriesLabel = document.createElement("span");
+    noSeriesLabel.className = "tree-label-text";
+    noSeriesLabel.textContent = "シリーズなし";
+    const noSeriesPill = document.createElement("span");
+    noSeriesPill.className = "count-pill";
+    noSeriesPill.textContent = String(noSeriesCount);
+    noSeriesBtn.append(noSeriesLabel, noSeriesPill);
+    noSeriesBtn.addEventListener("click", () => {
+      state.noSeriesOnly = !state.noSeriesOnly;
+      if (state.noSeriesOnly) state.selectedSeriesPrefix = null;
+      renderAll();
+    });
+    noSeriesRow.append(spacer, noSeriesBtn);
+    container.appendChild(noSeriesRow);
+  }
+
   renderTreeNodes(container, tree, {
     namespace: "series",
     isActive: (path) =>
+      !state.noSeriesOnly &&
       Boolean(state.selectedSeriesPrefix) &&
       normalizeHierarchyPath(state.selectedSeriesPrefix).toLowerCase() === path.toLowerCase(),
     onSelect: (path) => {
       const isSame =
+        !state.noSeriesOnly &&
         Boolean(state.selectedSeriesPrefix) &&
         normalizeHierarchyPath(state.selectedSeriesPrefix).toLowerCase() === path.toLowerCase();
+      state.noSeriesOnly = false;
       state.selectedSeriesPrefix = isSame ? null : path;
       renderAll();
     },
@@ -819,7 +874,7 @@ function createBookCard(book) {
   seriesBtn.type = "button";
   seriesBtn.className = "btn btn-small btn-ghost";
   seriesBtn.textContent =
-    meta.customTitle || meta.customSeries || effectiveVol.isCustomVolume
+    meta.customTitle || typeof meta.customSeries === "string" || effectiveVol.isCustomVolume
       ? "タイトル・シリーズ変更"
       : "タイトル・シリーズ編集";
   seriesBtn.addEventListener("click", async () => {
@@ -845,7 +900,7 @@ function createSeriesGroupElement(group) {
   const isCollapsed = group.isSeries && state.collapsedSeries.has(group.key);
 
   const section = document.createElement("section");
-  section.className = `series-group${isCollapsed ? " collapsed" : ""}`;
+  section.className = `series-group${isCollapsed ? " collapsed" : ""}${group.isNoSeries ? " no-series" : ""}`;
 
   const header = document.createElement("div");
   header.className = "series-header";
@@ -879,7 +934,7 @@ function createSeriesGroupElement(group) {
 
   const titleSpan = document.createElement("span");
   titleSpan.className = "series-title";
-  titleSpan.textContent = group.leafName || group.name;
+  titleSpan.textContent = group.isNoSeries ? "シリーズなし" : group.leafName || group.name;
   toggleBtn.appendChild(titleSpan);
 
   const countBadge = document.createElement("span");
@@ -924,9 +979,10 @@ function createSeriesGroupElement(group) {
   addSeriesTagBtn.className = "btn btn-small btn-ghost";
   addSeriesTagBtn.textContent = "一括タグ";
   addSeriesTagBtn.addEventListener("click", async () => {
+    const groupLabel = group.isNoSeries ? "シリーズなし" : group.name;
     const tag = await openInputDialog({
       title: "シリーズにタグを一括追加",
-      description: `「${group.name}」の ${group.books.length} 冊すべてにタグを追加します（/ で階層指定可）`,
+      description: `「${groupLabel}」の ${group.books.length} 冊すべてにタグを追加します（/ で階層指定可）`,
       placeholder: "例: ジャンル/漫画",
       suggestions: collectTagSuggestions(),
     });
@@ -948,7 +1004,7 @@ function createSeriesGroupElement(group) {
     renameSeriesBtn.addEventListener("click", async () => {
       const nextName = await openInputDialog({
         title: "シリーズ名を変更",
-        description: "階層パスも変更できます（/ 区切り）。空欄で決定すると手動シリーズ指定を解除します",
+        description: "階層パスも変更できます（/ 区切り）。空欄で決定するとシリーズなしにします",
         defaultValue: group.name,
         placeholder: "新しいシリーズ名",
         suggestions: collectSeriesSuggestions(),
@@ -956,7 +1012,7 @@ function createSeriesGroupElement(group) {
       if (nextName === null) return;
       await bulkSetCustomSeries(
         group.books.map((b) => b.asin),
-        normalizeHierarchyPath(nextName) || null
+        normalizeHierarchyPath(nextName)
       );
       await refreshStateAndRender();
     });
@@ -1095,6 +1151,7 @@ function renderShelfView() {
         book.title,
         ...(book.authors || []),
         book.autoSeries || "",
+        getEffectiveSeriesName(book, meta),
         meta?.customSeries || "",
       ]
         .join(" ")
@@ -1120,6 +1177,9 @@ function renderShelfView() {
       const aMax = Math.max(...a.books.map((x) => x.syncedAt || 0));
       const bMax = Math.max(...b.books.map((x) => x.syncedAt || 0));
       return bMax - aMax;
+    }
+    if (a.isNoSeries !== b.isNoSeries) {
+      return a.isNoSeries ? 1 : -1;
     }
     return a.name.localeCompare(b.name, "ja");
   });
@@ -1288,7 +1348,9 @@ function renderHighlightsView() {
   populateHighlightBookOptions();
   const rows = getFilteredHighlights();
   const activeFilters = [];
-  if (state.selectedSeriesPrefix) {
+  if (state.noSeriesOnly) {
+    activeFilters.push("シリーズ: シリーズなし");
+  } else if (state.selectedSeriesPrefix) {
     activeFilters.push(`シリーズ階層: ${state.selectedSeriesPrefix}`);
   }
   if (state.untaggedOnly) {
@@ -1490,12 +1552,31 @@ async function ensureCollectorReady(tabId, source) {
   }
 }
 
+function formatResolutionBreakdown(reasons = {}) {
+  const parts = [];
+  if (reasons.notFound > 0) parts.push(`ページなし ${reasons.notFound}`);
+  if (reasons.stillRomanized > 0) parts.push(`Amazon側も英字 ${reasons.stillRomanized}`);
+  if (reasons.ageGated > 0) parts.push(`18+確認 ${reasons.ageGated}`);
+  if (reasons.parseFailed > 0) parts.push(`抽出不可 ${reasons.parseFailed}`);
+  if (reasons.networkError > 0) parts.push(`通信エラー ${reasons.networkError}`);
+  return parts.join(" / ");
+}
+
 async function runJapaneseTitleResolution(targetBooks, { standalone = false } = {}) {
   if (!Array.isArray(targetBooks) || targetBooks.length === 0) {
     if (standalone) {
       showToast("補完対象の書籍はありません");
     }
-    return { resolvedBooks: [], attempted: 0, resolvedCount: 0, failedCount: 0, blocked: false, aborted: false };
+    return {
+      resolvedBooks: [],
+      attempted: 0,
+      resolvedCount: 0,
+      failedCount: 0,
+      blocked: false,
+      aborted: false,
+      reasons: {},
+      failures: [],
+    };
   }
 
   const controller = new AbortController();
@@ -1517,11 +1598,14 @@ async function runJapaneseTitleResolution(targetBooks, { standalone = false } = 
     failedCount: 0,
     blocked: false,
     aborted: false,
+    reasons: {},
+    failures: [],
   };
 
   try {
     result = await resolveJapaneseMetadataFromAmazon(targetBooks, {
       signal: controller.signal,
+      maxCount: standalone ? Infinity : 30,
       onProgress: ({ current, total, title }) => {
         if (!state.syncing) return;
         setSyncUiState(true, {
@@ -1537,20 +1621,49 @@ async function runJapaneseTitleResolution(targetBooks, { standalone = false } = 
       await mergeSyncedBooks(result.resolvedBooks, null);
     }
 
+    if (result.failedCount > 0 || result.blocked) {
+      console.info("[ShelfLayer] 日本語タイトル補完結果", {
+        attempted: result.attempted,
+        resolvedCount: result.resolvedCount,
+        failedCount: result.failedCount,
+        blocked: result.blocked,
+        reasons: result.reasons,
+        failures: (result.failures || []).slice(0, 20),
+      });
+    }
+
     if (standalone) {
       await refreshStateAndRender();
       if (!result.aborted) {
+        const breakdown = formatResolutionBreakdown(result.reasons);
+        const detailSuffix = breakdown ? `（${breakdown}）` : "";
+
         if (result.resolvedCount > 0 && result.blocked) {
           showToast(
-            `${result.resolvedCount} 冊の日本語タイトルを補完しました（アクセス制限のため途中で中断しました）`,
-            true
+            `${result.resolvedCount} 冊を補完しましたが、アクセス制限により途中で中断しました${detailSuffix}`,
+            true,
+            7000
+          );
+        } else if (result.resolvedCount > 0 && result.failedCount > 0) {
+          showToast(
+            `${result.resolvedCount} 冊の日本語タイトルを補完（未補完 ${result.failedCount} 冊${detailSuffix}）`,
+            false,
+            7000
           );
         } else if (result.resolvedCount > 0) {
           showToast(`${result.resolvedCount} 冊の日本語タイトルを補完しました`);
         } else if (result.blocked) {
-          showToast("Amazon.co.jp 側でアクセス制限が検出されたため中断しました（手動編集も可能です）", true);
+          showToast(
+            `Amazon.co.jp 側でアクセス制限（CAPTCHA / WAF）が検出されたため中断しました${detailSuffix}`,
+            true,
+            7000
+          );
         } else {
-          showToast("日本語タイトルを自動取得できませんでした（「タイトル・シリーズ編集」から手動変更できます）");
+          showToast(
+            `日本語タイトルを自動取得できませんでした${detailSuffix}（「タイトル・シリーズ編集」から手動変更できます）`,
+            false,
+            7000
+          );
         }
       }
     }
@@ -1723,6 +1836,7 @@ function bindEvents() {
 
   els.clearSeriesFilterBtn.addEventListener("click", () => {
     state.selectedSeriesPrefix = null;
+    state.noSeriesOnly = false;
     renderAll();
   });
 
@@ -1775,16 +1889,20 @@ function bindEvents() {
     if (asins.length === 0) return;
     const name = await openInputDialog({
       title: "選択した本をシリーズにまとめる",
-      description: `${asins.length} 冊に設定するシリーズ名を入力してください（/ で階層指定可）`,
+      description: `${asins.length} 冊に設定するシリーズ名を入力してください（/ で階層指定可・空欄でシリーズなし）`,
       placeholder: "例: 漫画/ファンタジー/作品名",
       suggestions: collectSeriesSuggestions(),
     });
-    const clean = normalizeHierarchyPath(name || "");
-    if (!clean) return;
+    if (name === null) return;
+    const clean = normalizeHierarchyPath(name);
     await bulkSetCustomSeries(asins, clean);
     state.selectedAsins.clear();
     await refreshStateAndRender();
-    showToast(`「${clean}」シリーズにまとめました`);
+    showToast(
+      clean
+        ? `「${clean}」シリーズにまとめました`
+        : `${asins.length} 冊をシリーズなしに設定しました`
+    );
   });
 
   els.bulkAddTagBtn.addEventListener("click", async () => {
@@ -1871,6 +1989,7 @@ function bindEvents() {
     await clearAllData();
     state.selectedAsins.clear();
     state.selectedSeriesPrefix = null;
+    state.noSeriesOnly = false;
     state.selectedTags.clear();
     state.untaggedOnly = false;
     await refreshStateAndRender();

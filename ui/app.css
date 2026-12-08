@@ -582,6 +582,10 @@ body {
   font-weight: 700;
 }
 
+.series-group.no-series .series-title {
+  color: var(--text-muted);
+}
+
 .series-badge {
   font-size: 11px;
   padding: 2px 7px;

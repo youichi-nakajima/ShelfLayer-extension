@@ -1,6 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
+  NO_SERIES_GROUP_KEY,
   getEffectiveSeriesName,
   getEffectiveTitle,
   getEffectiveVolume,
@@ -201,6 +202,33 @@ describe("customTitle overrides in series helpers", () => {
     assert.deepEqual(
       groups[0].books.map((b) => b.asin),
       ["B11", "B10"]
+    );
+  });
+
+  it("treats customSeries === '' as no-series and groups them without marking as a series", () => {
+    const books = [
+      { asin: "B1", title: "単発本A (1)", autoSeries: "単発本A", volume: 1 },
+      { asin: "B2", title: "単発本B (2)", autoSeries: "単発本B", volume: 2 },
+      { asin: "B3", title: "通常シリーズ (1)", autoSeries: "通常シリーズ", volume: 1 },
+    ];
+    const userMeta = {
+      B1: { customSeries: "", customTitle: "カスタムタイトル (1)" },
+      B2: { customSeries: "" },
+    };
+
+    assert.equal(getEffectiveSeriesName(books[0], userMeta.B1), "");
+    assert.equal(getEffectiveSeriesName(books[2], undefined), "通常シリーズ");
+
+    const groups = groupBooksBySeries(books, userMeta, {});
+    const noSeriesGroup = groups.find((g) => g.key === NO_SERIES_GROUP_KEY);
+    assert.ok(noSeriesGroup);
+    assert.equal(noSeriesGroup.name, "");
+    assert.equal(noSeriesGroup.isNoSeries, true);
+    assert.equal(noSeriesGroup.isSeries, false);
+    assert.equal(noSeriesGroup.hasCustomSeries, false);
+    assert.deepEqual(
+      noSeriesGroup.books.map((b) => b.asin),
+      ["B1", "B2"]
     );
   });
 });
