@@ -1,6 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { createStorage } from "../lib/storage.js";
+import { needsJapaneseTitleResolution } from "../lib/title-resolver.js";
 import {
   getNextReadingStatus,
   normalizeRating,
@@ -459,5 +460,99 @@ describe("storage", () => {
 
     const third = await storage.mergeSyncedBooks([{ asin: "B801", title: "テスト本2 更新" }], "notebook");
     assert.deepEqual(third.addedAsins, []);
+  });
+
+  it("strips (Japanese Edition) on sync merge while preserving romanizedTitle detection", async () => {
+    const storage = createStorage(createMockStorageArea());
+
+    await storage.mergeSyncedBooks(
+      [
+        { asin: "B900000001", title: "「ぴえん」という病 (Japanese Edition)" },
+        { asin: "B900000002", title: "テスト書籍（Japanese Edition）" },
+        { asin: "B900000003", title: "aigakaerumentaruherusu (Japanese Edition)" },
+      ],
+      "library"
+    );
+
+    let state = await storage.loadAllState();
+    assert.equal(state.books.B900000001.title, "「ぴえん」という病");
+    assert.equal(state.books.B900000001.romanizedTitle, undefined);
+    assert.equal(needsJapaneseTitleResolution(state.books.B900000001), false);
+
+    assert.equal(state.books.B900000002.title, "テスト書籍");
+    assert.equal(state.books.B900000002.romanizedTitle, undefined);
+
+    assert.equal(state.books.B900000003.title, "aigakaerumentaruherusu");
+    assert.equal(state.books.B900000003.romanizedTitle, true);
+    assert.equal(needsJapaneseTitleResolution(state.books.B900000003), true);
+
+    // 日本語タイトルが来た場合はアップグレードされて romanizedTitle が外れること
+    await storage.mergeSyncedBooks(
+      [{ asin: "B900000003", title: "AIが変えるメンタルヘルス (Japanese Edition)" }],
+      null
+    );
+    state = await storage.loadAllState();
+    assert.equal(state.books.B900000003.title, "AIが変えるメンタルヘルス");
+    assert.equal(state.books.B900000003.romanizedTitle, undefined);
+    assert.equal(needsJapaneseTitleResolution(state.books.B900000003), false);
+
+    // 再同期でローマ字版が来ても日本語タイトルが保護されること
+    await storage.mergeSyncedBooks(
+      [{ asin: "B900000003", title: "aigakaerumentaruherusu (Japanese Edition)" }],
+      "notebook"
+    );
+    state = await storage.loadAllState();
+    assert.equal(state.books.B900000003.title, "AIが変えるメンタルヘルス");
+    assert.equal(state.books.B900000003.romanizedTitle, undefined);
+  });
+
+  it("cleans up pre-existing stored book titles via cleanupStoredBookTitles", async () => {
+    const area = createMockStorageArea();
+    await area.set({
+      sl_books: {
+        B910000001: {
+          asin: "B910000001",
+          title: "既存日本語タイトル (2) (Japanese Edition)",
+          autoSeries: "既存日本語タイトル (2) (Japanese Edition)",
+          volume: null,
+          volumeLabel: null,
+        },
+        B910000002: {
+          asin: "B910000002",
+          title: "kizonromanized (Japanese Edition)",
+          autoSeries: "kizonromanized (Japanese Edition)",
+          volume: null,
+          volumeLabel: null,
+        },
+        B910000003: {
+          asin: "B910000003",
+          title: "日本語アップグレード済み",
+          romanizedTitle: true,
+        },
+        B910000004: {
+          asin: "B910000004",
+          title: "Clean English Book",
+        },
+      },
+    });
+
+    const storage = createStorage(area);
+    await storage.cleanupStoredBookTitles();
+    const state = await storage.loadAllState();
+
+    assert.equal(state.books.B910000001.title, "既存日本語タイトル (2)");
+    assert.equal(state.books.B910000001.autoSeries, "既存日本語タイトル");
+    assert.equal(state.books.B910000001.volume, 2);
+    assert.equal(state.books.B910000001.romanizedTitle, undefined);
+
+    assert.equal(state.books.B910000002.title, "kizonromanized");
+    assert.equal(state.books.B910000002.romanizedTitle, true);
+    assert.equal(needsJapaneseTitleResolution(state.books.B910000002), true);
+
+    assert.equal(state.books.B910000003.title, "日本語アップグレード済み");
+    assert.equal(state.books.B910000003.romanizedTitle, undefined);
+
+    assert.equal(state.books.B910000004.title, "Clean English Book");
+    assert.equal(state.books.B910000004.romanizedTitle, undefined);
   });
 });

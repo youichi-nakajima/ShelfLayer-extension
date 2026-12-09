@@ -4,6 +4,9 @@ import {
   buildAuthorTags,
   buildHierarchyTree,
   buildSeriesFolderTree,
+  countFolderSeriesGroups,
+  findSeriesFolderNode,
+  getParentHierarchyPath,
   matchesHierarchyPrefix,
   normalizeHierarchyPath,
   renameHierarchyPrefix,
@@ -154,6 +157,39 @@ describe("buildSeriesFolderTree", () => {
       byRating.children.map((c) => c.name),
       ["か", "さ", "あ"]
     );
+  });
+});
+
+describe("getParentHierarchyPath, findSeriesFolderNode & countFolderSeriesGroups", () => {
+  it("resolves parent paths, searches folder nodes with exact/fallback mode, and counts nested series", () => {
+    assert.equal(getParentHierarchyPath("漫画 ／ SF / 銀河"), "漫画/SF");
+    assert.equal(getParentHierarchyPath("漫画/SF"), "漫画");
+    assert.equal(getParentHierarchyPath("単巻"), "");
+    assert.equal(getParentHierarchyPath(""), "");
+
+    const groups = [
+      { key: "__no_series__", name: "", isNoSeries: true, books: [{ asin: "B0" }], totalHighlights: 0 },
+      { key: "単巻", name: "単巻", books: [{ asin: "B1" }], totalHighlights: 0 },
+      { key: "技術書", name: "技術書", books: [{ asin: "B2" }], totalHighlights: 1 },
+      { key: "技術書/設計", name: "技術書/設計", books: [{ asin: "B3" }], totalHighlights: 2 },
+      { key: "漫画/sf/銀河", name: "漫画/SF/銀河", books: [{ asin: "B4" }], totalHighlights: 0 },
+      { key: "漫画/sf/星界", name: "漫画/SF/星界", books: [{ asin: "B5" }], totalHighlights: 0 },
+      { key: "漫画/日常/ねこ", name: "漫画/日常/ねこ", books: [{ asin: "B6" }], totalHighlights: 0 },
+    ];
+    const tree = buildSeriesFolderTree(groups);
+
+    assert.equal(findSeriesFolderNode(tree, "", { exact: true }), tree);
+    assert.equal(findSeriesFolderNode(tree, "漫画/sf", { exact: true })?.path, "漫画/SF");
+    assert.equal(findSeriesFolderNode(tree, "漫画/SF/銀河", { exact: true }), null);
+    assert.equal(findSeriesFolderNode(tree, "漫画/SF/銀河", { exact: false })?.path, "漫画/SF");
+    assert.equal(findSeriesFolderNode(tree, "存在しない階層", { exact: true }), null);
+    assert.equal(findSeriesFolderNode(tree, "存在しない階層", { exact: false }), tree);
+
+    const mangaFolder = findSeriesFolderNode(tree, "漫画", { exact: true });
+    const techFolder = findSeriesFolderNode(tree, "技術書", { exact: true });
+    assert.equal(countFolderSeriesGroups(mangaFolder), 3);
+    assert.equal(countFolderSeriesGroups(techFolder), 2);
+    assert.equal(countFolderSeriesGroups(tree), 6);
   });
 });
 

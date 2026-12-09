@@ -1,9 +1,13 @@
 import { syncLibraryDirectly, syncNotebookDirectly } from "../lib/direct-sync.js";
 import { buildKindleReaderUrl } from "../lib/kindle-links.js";
 import {
+  AUTHOR_TAG_PREFIX,
   buildAuthorTags,
   buildHierarchyTree,
   buildSeriesFolderTree,
+  countFolderSeriesGroups,
+  findSeriesFolderNode,
+  getParentHierarchyPath,
   matchesHierarchyPrefix,
   normalizeHierarchyPath,
   renameHierarchyPrefix,
@@ -32,6 +36,7 @@ import {
   bulkRenameTagPrefix,
   bulkSetCustomSeries,
   bulkSetReadingStatus,
+  cleanupStoredBookTitles,
   clearAllData,
   exportBackup,
   importBackup,
@@ -44,6 +49,32 @@ import {
 
 const KINDLE_NOTEBOOK_URL = "https://read.amazon.co.jp/notebook";
 const KINDLE_LIBRARY_URL = "https://read.amazon.co.jp/kindle-library";
+const VIEW_MODE_STORAGE_KEY = "sl_shelfViewMode";
+
+function loadSavedViewMode() {
+  try {
+    return localStorage.getItem(VIEW_MODE_STORAGE_KEY) === "grid" ? "grid" : "detail";
+  } catch {
+    return "detail";
+  }
+}
+
+function saveViewMode(mode) {
+  try {
+    localStorage.setItem(VIEW_MODE_STORAGE_KEY, mode);
+  } catch {
+    // ストレージ無効環境では無視
+  }
+}
+
+function syncTopbarHeightVar() {
+  const topbar = document.querySelector(".topbar");
+  if (!topbar) return;
+  const height = Math.floor(topbar.getBoundingClientRect().height);
+  if (height > 0) {
+    document.documentElement.style.setProperty("--topbar-height", `${height}px`);
+  }
+}
 
 const state = {
   books: {},
@@ -63,6 +94,10 @@ const state = {
 
   shelfSearch: "",
   shelfSort: "seriesName",
+  shelfViewMode: loadSavedViewMode(),
+  openedGridFolderPath: null,
+  openedGridSeriesKey: null,
+  currentGridBasePath: "",
   collapsedSeries: new Set(),
   collapsedSeriesFolders: new Set(),
   collapsedTreeNodes: new Set(),
@@ -86,6 +121,7 @@ const els = {
   syncLibraryBtn: document.getElementById("syncLibraryBtn"),
   syncLibraryFullBtn: document.getElementById("syncLibraryFullBtn"),
   resolveTitlesBtn: document.getElementById("resolveTitlesBtn"),
+  utilityMenu: document.getElementById("utilityMenu"),
   exportJsonBtn: document.getElementById("exportJsonBtn"),
   importJsonBtn: document.getElementById("importJsonBtn"),
   importFileInput: document.getElementById("importFileInput"),
@@ -130,6 +166,7 @@ const els = {
   shelfView: document.getElementById("shelfView"),
   shelfSearchInput: document.getElementById("shelfSearchInput"),
   shelfSortSelect: document.getElementById("shelfSortSelect"),
+  shelfViewModeToggle: document.getElementById("shelfViewModeToggle"),
   expandAllBtn: document.getElementById("expandAllBtn"),
   collapseAllBtn: document.getElementById("collapseAllBtn"),
   bulkBar: document.getElementById("bulkBar"),
@@ -400,6 +437,10 @@ function bookMatchesRatingFilter(book) {
   return true;
 }
 
+function isAuthorTagPath(tag) {
+  return tag === AUTHOR_TAG_PREFIX || tag.startsWith(`${AUTHOR_TAG_PREFIX}/`);
+}
+
 function getAllBooksArray() {
   return Object.values(state.books);
 }
@@ -552,6 +593,15 @@ function renderViewToggle() {
   els.shelfOptionsSection.classList.toggle("hidden", !isShelf);
 }
 
+function renderViewModeToggle() {
+  for (const btn of els.shelfViewModeToggle.querySelectorAll(".view-mode-btn[data-mode]")) {
+    btn.classList.toggle("active", btn.dataset.mode === state.shelfViewMode);
+  }
+  const isGrid = state.shelfViewMode === "grid";
+  els.expandAllBtn.classList.toggle("hidden", isGrid);
+  els.collapseAllBtn.classList.toggle("hidden", isGrid);
+}
+
 async function openBookInKindleWeb(book) {
   if (!book?.asin || book.asin.startsWith("DEMO")) {
     showToast("デモデータのため Kindle Web ページを開けません（同期した Kindle 本ではブラウザで開きます）");
@@ -697,6 +747,7 @@ function renderSidebarSeriesTree() {
     noSeriesBtn.addEventListener("click", () => {
       state.noSeriesOnly = !state.noSeriesOnly;
       if (state.noSeriesOnly) state.selectedSeriesPrefix = null;
+      resetGridDrilldown();
       renderAll();
     });
     noSeriesRow.append(spacer, noSeriesBtn);
@@ -716,6 +767,7 @@ function renderSidebarSeriesTree() {
         normalizeHierarchyPath(state.selectedSeriesPrefix).toLowerCase() === path.toLowerCase();
       state.noSeriesOnly = false;
       state.selectedSeriesPrefix = isSame ? null : path;
+      resetGridDrilldown();
       renderAll();
     },
   });
@@ -835,6 +887,58 @@ function createPlaceholderCover(title) {
   return div;
 }
 
+function createBookStatusSelect(book, displayTitle, currentStatus) {
+  const statusSelect = document.createElement("select");
+  statusSelect.className = `reading-status-select ${currentStatus || "unset"}`;
+  statusSelect.setAttribute("aria-label", `${displayTitle} の読書状態`);
+  for (const [val, label] of [
+    ["", "未設定"],
+    ["reading", READING_STATUS_LABELS.reading],
+    ["unread", READING_STATUS_LABELS.unread],
+    ["finished", READING_STATUS_LABELS.finished],
+    ["paused", READING_STATUS_LABELS.paused],
+  ]) {
+    const opt = document.createElement("option");
+    opt.value = val;
+    opt.textContent = label;
+    statusSelect.appendChild(opt);
+  }
+  statusSelect.value = currentStatus || "";
+  statusSelect.addEventListener("click", (e) => e.stopPropagation());
+  statusSelect.addEventListener("dblclick", (e) => e.stopPropagation());
+  statusSelect.addEventListener("change", async () => {
+    const nextStatus = normalizeReadingStatus(statusSelect.value);
+    await updateBookMeta(book.asin, { readingStatus: nextStatus });
+    await refreshStateAndRender();
+  });
+  return statusSelect;
+}
+
+function createBookRatingStars(book, currentRating) {
+  const starsWrap = document.createElement("div");
+  starsWrap.className = "rating-stars";
+  for (let star = 1; star <= 5; star += 1) {
+    const filled = currentRating !== null && star <= currentRating;
+    const starBtn = document.createElement("button");
+    starBtn.type = "button";
+    starBtn.className = `star-btn${filled ? " filled" : ""}`;
+    starBtn.textContent = "★";
+    starBtn.setAttribute("aria-label", `★${star} を設定`);
+    starBtn.title =
+      currentRating === star
+        ? `★${star}（クリックで評価を解除）`
+        : `★${star} に評価`;
+    starBtn.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      const nextRating = currentRating === star ? null : star;
+      await updateBookMeta(book.asin, { rating: nextRating });
+      await refreshStateAndRender();
+    });
+    starsWrap.appendChild(starBtn);
+  }
+  return starsWrap;
+}
+
 function createBookCard(book) {
   const meta = state.userMeta[book.asin] || { tags: [], customSeries: null };
   const highlightList = state.highlights[book.asin] || [];
@@ -876,9 +980,9 @@ function createBookCard(book) {
   const titleEl = document.createElement("h3");
   titleEl.className = "book-title";
   titleEl.textContent = displayTitle;
-  if (meta.customTitle) {
-    titleEl.title = `同期タイトル: ${book.title || book.asin}`;
-  }
+  titleEl.title = meta.customTitle
+    ? `${displayTitle}\n同期タイトル: ${book.title || book.asin}`
+    : displayTitle;
   topRow.appendChild(titleEl);
 
   const effectiveVol = getEffectiveVolume(book, meta);
@@ -895,57 +999,15 @@ function createBookCard(book) {
   const authorsEl = document.createElement("div");
   authorsEl.className = "book-authors";
   authorsEl.textContent = book.authors?.length ? book.authors.join(" / ") : "著者不明";
+  authorsEl.title = authorsEl.textContent;
 
   const statusRatingRow = document.createElement("div");
   statusRatingRow.className = "book-status-rating-row";
 
   const currentStatus = normalizeReadingStatus(meta.readingStatus);
-  const statusSelect = document.createElement("select");
-  statusSelect.className = `reading-status-select ${currentStatus || "unset"}`;
-  statusSelect.setAttribute("aria-label", `${displayTitle} の読書状態`);
-  for (const [val, label] of [
-    ["", "未設定"],
-    ["reading", READING_STATUS_LABELS.reading],
-    ["unread", READING_STATUS_LABELS.unread],
-    ["finished", READING_STATUS_LABELS.finished],
-    ["paused", READING_STATUS_LABELS.paused],
-  ]) {
-    const opt = document.createElement("option");
-    opt.value = val;
-    opt.textContent = label;
-    statusSelect.appendChild(opt);
-  }
-  statusSelect.value = currentStatus || "";
-  statusSelect.addEventListener("click", (e) => e.stopPropagation());
-  statusSelect.addEventListener("dblclick", (e) => e.stopPropagation());
-  statusSelect.addEventListener("change", async () => {
-    const nextStatus = normalizeReadingStatus(statusSelect.value);
-    await updateBookMeta(book.asin, { readingStatus: nextStatus });
-    await refreshStateAndRender();
-  });
-
-  const starsWrap = document.createElement("div");
-  starsWrap.className = "rating-stars";
+  const statusSelect = createBookStatusSelect(book, displayTitle, currentStatus);
   const currentRating = normalizeRating(meta.rating);
-  for (let star = 1; star <= 5; star += 1) {
-    const filled = currentRating !== null && star <= currentRating;
-    const starBtn = document.createElement("button");
-    starBtn.type = "button";
-    starBtn.className = `star-btn${filled ? " filled" : ""}`;
-    starBtn.textContent = filled ? "★" : "☆";
-    starBtn.setAttribute("aria-label", `★${star} を設定`);
-    starBtn.title =
-      currentRating === star
-        ? `★${star}（クリックで評価を解除）`
-        : `★${star} に評価`;
-    starBtn.addEventListener("click", async (e) => {
-      e.stopPropagation();
-      const nextRating = currentRating === star ? null : star;
-      await updateBookMeta(book.asin, { rating: nextRating });
-      await refreshStateAndRender();
-    });
-    starsWrap.appendChild(starBtn);
-  }
+  const starsWrap = createBookRatingStars(book, currentRating);
 
   statusRatingRow.append(statusSelect, starsWrap);
 
@@ -955,7 +1017,7 @@ function createBookCard(book) {
 
   for (const tag of meta.tags || []) {
     const chip = document.createElement("span");
-    chip.className = "tag-chip";
+    chip.className = `tag-chip ${isAuthorTagPath(tag) ? "author-tag" : "custom-tag"}`;
     chip.title = "ダブルクリックでタグを編集";
     chip.addEventListener("dblclick", async (e) => {
       if (e.target.closest(".tag-remove-btn")) return;
@@ -1077,71 +1139,13 @@ function updateBulkBar() {
   els.bulkSelectedCount.textContent = `${count} 冊選択中`;
 }
 
-function createSeriesGroupElement(group) {
-  const isCollapsed = group.isSeries && state.collapsedSeries.has(group.key);
-
-  const section = document.createElement("section");
-  section.className = `series-group${isCollapsed ? " collapsed" : ""}${group.isNoSeries ? " no-series" : ""}`;
-
-  const header = document.createElement("div");
-  header.className = "series-header";
-
-  const toggleBtn = document.createElement("button");
-  toggleBtn.type = "button";
-  toggleBtn.className = "series-toggle-btn";
-  if (group.isSeries) {
-    const caret = document.createElement("span");
-    caret.className = "series-caret";
-    caret.textContent = isCollapsed ? "▶" : "▼";
-    toggleBtn.appendChild(caret);
-  }
-
-  const firstWithCover = group.books.find((b) => b.coverUrl);
-  if (firstWithCover) {
-    const miniImg = document.createElement("img");
-    miniImg.className = "series-mini-cover";
-    miniImg.src = firstWithCover.coverUrl;
-    miniImg.alt = "";
-    miniImg.loading = "lazy";
-    toggleBtn.appendChild(miniImg);
-  }
-
-  if (group.parentPath) {
-    const crumb = document.createElement("span");
-    crumb.className = "series-parent-crumb";
-    crumb.textContent = `${group.parentPath} /`;
-    toggleBtn.appendChild(crumb);
-  }
-
-  const titleSpan = document.createElement("span");
-  titleSpan.className = "series-title";
-  titleSpan.textContent = group.isNoSeries ? "シリーズなし" : group.leafName || group.name;
-  toggleBtn.appendChild(titleSpan);
-
-  const countBadge = document.createElement("span");
-  countBadge.className = "series-badge";
-  countBadge.textContent = `${group.books.length} 冊`;
-  toggleBtn.appendChild(countBadge);
-
-  if (group.totalHighlights > 0) {
-    const hlBadge = document.createElement("span");
-    hlBadge.className = "series-badge";
-    hlBadge.textContent = `ハイライト ${group.totalHighlights}`;
-    toggleBtn.appendChild(hlBadge);
-  }
-
-  if (group.hasCustomSeries) {
-    const customBadge = document.createElement("span");
-    customBadge.className = "series-badge custom";
-    customBadge.textContent = "手動シリーズ";
-    toggleBtn.appendChild(customBadge);
-  }
-
+function computeGroupMetaStats(group) {
   let finishedCount = 0;
   let readingCount = 0;
   let hasAnyStatus = false;
   let ratingSum = 0;
   let ratingCount = 0;
+
   for (const b of group.books) {
     const m = state.userMeta[b.asin];
     const st = normalizeReadingStatus(m?.readingStatus);
@@ -1156,43 +1160,58 @@ function createSeriesGroupElement(group) {
       ratingCount += 1;
     }
   }
-  const allFinished = group.books.length > 0 && finishedCount === group.books.length;
 
-  if ((group.isSeries || group.books.length >= 2) && hasAnyStatus) {
-    const progBadge = document.createElement("span");
-    progBadge.className = `series-badge read-progress${allFinished ? " complete" : ""}`;
-    progBadge.textContent = `読了 ${finishedCount} / ${group.books.length} 冊`;
-    progBadge.title =
-      readingCount > 0
-        ? `読了 ${finishedCount} 冊 / 読書中 ${readingCount} 冊`
-        : `読了 ${finishedCount} / ${group.books.length} 冊`;
-    toggleBtn.appendChild(progBadge);
+  return {
+    finishedCount,
+    readingCount,
+    hasAnyStatus,
+    allFinished: group.books.length > 0 && finishedCount === group.books.length,
+    ratingCount,
+    avgRating: ratingCount > 0 ? ratingSum / ratingCount : 0,
+  };
+}
+
+function appendSeriesMetaBadges(targetEl, group, stats) {
+  const countBadge = document.createElement("span");
+  countBadge.className = "series-badge";
+  countBadge.textContent = `${group.books.length} 冊`;
+  targetEl.appendChild(countBadge);
+
+  if (group.totalHighlights > 0) {
+    const hlBadge = document.createElement("span");
+    hlBadge.className = "series-badge";
+    hlBadge.textContent = `ハイライト ${group.totalHighlights}`;
+    targetEl.appendChild(hlBadge);
   }
 
-  if ((group.isSeries || group.books.length >= 2) && ratingCount > 0) {
-    const avg = ratingSum / ratingCount;
+  if (group.hasCustomSeries) {
+    const customBadge = document.createElement("span");
+    customBadge.className = "series-badge custom";
+    customBadge.textContent = "手動シリーズ";
+    targetEl.appendChild(customBadge);
+  }
+
+  if ((group.isSeries || group.books.length >= 2) && stats.hasAnyStatus) {
+    const progBadge = document.createElement("span");
+    progBadge.className = `series-badge read-progress${stats.allFinished ? " complete" : ""}`;
+    progBadge.textContent = `読了 ${stats.finishedCount} / ${group.books.length} 冊`;
+    progBadge.title =
+      stats.readingCount > 0
+        ? `読了 ${stats.finishedCount} 冊 / 読書中 ${stats.readingCount} 冊`
+        : `読了 ${stats.finishedCount} / ${group.books.length} 冊`;
+    targetEl.appendChild(progBadge);
+  }
+
+  if ((group.isSeries || group.books.length >= 2) && stats.ratingCount > 0) {
     const avgBadge = document.createElement("span");
     avgBadge.className = "series-badge rating-avg";
-    avgBadge.textContent = `★ ${avg.toFixed(1)}`;
-    avgBadge.title = `評価平均 ★${avg.toFixed(2)}（${ratingCount} 冊評価済み）`;
-    toggleBtn.appendChild(avgBadge);
+    avgBadge.textContent = `★ ${stats.avgRating.toFixed(1)}`;
+    avgBadge.title = `評価平均 ★${stats.avgRating.toFixed(2)}（${stats.ratingCount} 冊評価済み）`;
+    targetEl.appendChild(avgBadge);
   }
+}
 
-  if (group.isSeries) {
-    toggleBtn.addEventListener("click", () => {
-      if (state.collapsedSeries.has(group.key)) {
-        state.collapsedSeries.delete(group.key);
-      } else {
-        state.collapsedSeries.add(group.key);
-      }
-      section.classList.toggle("collapsed");
-      const caret = toggleBtn.querySelector(".series-caret");
-      if (caret) {
-        caret.textContent = section.classList.contains("collapsed") ? "▶" : "▼";
-      }
-    });
-  }
-
+function createSeriesActionButtons(group, stats) {
   const actions = document.createElement("div");
   actions.className = "series-actions";
 
@@ -1245,20 +1264,83 @@ function createSeriesGroupElement(group) {
     const markSeriesBtn = document.createElement("button");
     markSeriesBtn.type = "button";
     markSeriesBtn.className = "btn btn-small btn-ghost";
-    markSeriesBtn.textContent = allFinished ? "読了を解除" : "全巻読了";
+    markSeriesBtn.textContent = stats.allFinished ? "読了を解除" : "全巻読了";
     markSeriesBtn.addEventListener("click", async () => {
       await bulkSetReadingStatus(
         group.books.map((b) => b.asin),
-        allFinished ? null : "finished"
+        stats.allFinished ? null : "finished"
       );
       await refreshStateAndRender();
       showToast(
-        allFinished ? "シリーズの読了状態を解除しました" : "シリーズをすべて「読了」にしました"
+        stats.allFinished ? "シリーズの読了状態を解除しました" : "シリーズをすべて「読了」にしました"
       );
     });
     actions.appendChild(markSeriesBtn);
   }
 
+  return actions;
+}
+
+function createSeriesGroupElement(group) {
+  const isCollapsed = group.isSeries && state.collapsedSeries.has(group.key);
+
+  const section = document.createElement("section");
+  section.className = `series-group${isCollapsed ? " collapsed" : ""}${group.isNoSeries ? " no-series" : ""}`;
+
+  const header = document.createElement("div");
+  header.className = "series-header";
+
+  const toggleBtn = document.createElement("button");
+  toggleBtn.type = "button";
+  toggleBtn.className = "series-toggle-btn";
+  if (group.isSeries) {
+    const caret = document.createElement("span");
+    caret.className = "series-caret";
+    caret.textContent = isCollapsed ? "▶" : "▼";
+    toggleBtn.appendChild(caret);
+  }
+
+  const firstWithCover = group.books.find((b) => b.coverUrl);
+  if (firstWithCover) {
+    const miniImg = document.createElement("img");
+    miniImg.className = "series-mini-cover";
+    miniImg.src = firstWithCover.coverUrl;
+    miniImg.alt = "";
+    miniImg.loading = "lazy";
+    toggleBtn.appendChild(miniImg);
+  }
+
+  if (group.parentPath) {
+    const crumb = document.createElement("span");
+    crumb.className = "series-parent-crumb";
+    crumb.textContent = `${group.parentPath} /`;
+    toggleBtn.appendChild(crumb);
+  }
+
+  const titleSpan = document.createElement("span");
+  titleSpan.className = "series-title";
+  titleSpan.textContent = group.isNoSeries ? "シリーズなし" : group.leafName || group.name;
+  toggleBtn.appendChild(titleSpan);
+
+  const stats = computeGroupMetaStats(group);
+  appendSeriesMetaBadges(toggleBtn, group, stats);
+
+  if (group.isSeries) {
+    toggleBtn.addEventListener("click", () => {
+      if (state.collapsedSeries.has(group.key)) {
+        state.collapsedSeries.delete(group.key);
+      } else {
+        state.collapsedSeries.add(group.key);
+      }
+      section.classList.toggle("collapsed");
+      const caret = toggleBtn.querySelector(".series-caret");
+      if (caret) {
+        caret.textContent = section.classList.contains("collapsed") ? "▶" : "▼";
+      }
+    });
+  }
+
+  const actions = createSeriesActionButtons(group, stats);
   header.append(toggleBtn, actions);
 
   const grid = document.createElement("div");
@@ -1278,6 +1360,647 @@ function getGroupLatestSyncedAt(group) {
     if (ts > maxTs) maxTs = ts;
   }
   return maxTs;
+}
+
+function createCoverImageOrPlaceholder(book, displayTitle) {
+  const createPlaceholder = () => {
+    const div = document.createElement("div");
+    div.className = "cover-tile-placeholder";
+    div.textContent = (displayTitle || "BOOK").slice(0, 14);
+    return div;
+  };
+
+  if (book?.coverUrl) {
+    const img = document.createElement("img");
+    img.className = "cover-tile-img";
+    img.src = book.coverUrl;
+    img.alt = "";
+    img.loading = "lazy";
+    img.addEventListener("error", () => {
+      img.replaceWith(createPlaceholder());
+    });
+    return img;
+  }
+  return createPlaceholder();
+}
+
+function createBookCoverTile(book, { showInlineControls = false } = {}) {
+  const meta = state.userMeta[book.asin] || { tags: [], customSeries: null };
+  const displayTitle = getEffectiveTitle(book, meta);
+
+  const tile = document.createElement("article");
+  tile.className = `cover-tile${state.selectedAsins.has(book.asin) ? " selected" : ""}`;
+  tile.title = `${displayTitle}\n（ダブルクリックで Kindle Web で開く）`;
+  tile.addEventListener("dblclick", (e) => {
+    if (e.target.closest("button, input, select, a")) return;
+    openBookInKindleWeb(book);
+  });
+
+  const media = document.createElement("div");
+  media.className = "cover-tile-media";
+  media.appendChild(createCoverImageOrPlaceholder(book, displayTitle));
+
+  const checkbox = document.createElement("input");
+  checkbox.type = "checkbox";
+  checkbox.className = "cover-tile-check";
+  checkbox.checked = state.selectedAsins.has(book.asin);
+  checkbox.setAttribute("aria-label", `${displayTitle} を選択`);
+  checkbox.addEventListener("click", (e) => e.stopPropagation());
+  checkbox.addEventListener("dblclick", (e) => e.stopPropagation());
+  checkbox.addEventListener("change", () => {
+    if (checkbox.checked) {
+      state.selectedAsins.add(book.asin);
+    } else {
+      state.selectedAsins.delete(book.asin);
+    }
+    tile.classList.toggle("selected", checkbox.checked);
+    updateBulkBar();
+  });
+  media.appendChild(checkbox);
+
+  const effectiveVol = getEffectiveVolume(book, meta);
+  if (effectiveVol.volumeLabel) {
+    const volBadge = document.createElement("span");
+    volBadge.className = "cover-vol-badge";
+    volBadge.textContent = effectiveVol.volumeLabel;
+    media.appendChild(volBadge);
+  }
+
+  const currentStatus = normalizeReadingStatus(meta.readingStatus);
+  const currentRating = normalizeRating(meta.rating);
+
+  if (!showInlineControls && (currentStatus !== null || currentRating !== null)) {
+    const bottomBadges = document.createElement("div");
+    bottomBadges.className = "cover-bottom-badges";
+    if (currentStatus !== null) {
+      const statusPill = document.createElement("span");
+      statusPill.className = `cover-status-pill ${currentStatus}`;
+      statusPill.textContent = READING_STATUS_LABELS[currentStatus];
+      bottomBadges.appendChild(statusPill);
+    }
+    if (currentRating !== null) {
+      const ratingPill = document.createElement("span");
+      ratingPill.className = "cover-rating-pill";
+      ratingPill.textContent = `★${currentRating}`;
+      bottomBadges.appendChild(ratingPill);
+    }
+    media.appendChild(bottomBadges);
+  }
+
+  const titleEl = document.createElement("h3");
+  titleEl.className = "cover-tile-title";
+  titleEl.textContent = displayTitle;
+  titleEl.title = meta.customTitle
+    ? `${displayTitle}\n同期タイトル: ${book.title || book.asin}`
+    : displayTitle;
+
+  const subEl = document.createElement("div");
+  subEl.className = "cover-tile-sub";
+  subEl.textContent = book.authors?.length ? book.authors.join(" / ") : "著者不明";
+  subEl.title = subEl.textContent;
+
+  tile.append(media, titleEl, subEl);
+
+  if (showInlineControls) {
+    const controls = document.createElement("div");
+    controls.className = "cover-tile-controls";
+
+    const topControls = document.createElement("div");
+    topControls.className = "cover-tile-controls-top";
+    const statusSelect = createBookStatusSelect(book, displayTitle, currentStatus);
+
+    const editBtn = document.createElement("button");
+    editBtn.type = "button";
+    editBtn.className = "btn btn-ghost cover-edit-btn";
+    editBtn.textContent = "編集";
+    editBtn.title = "タイトル・シリーズ・巻数を編集";
+    editBtn.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      const result = await openSeriesEditDialog(book, meta);
+      if (!result) return;
+      await updateBookMeta(book.asin, result);
+      await refreshStateAndRender();
+    });
+
+    topControls.append(statusSelect, editBtn);
+    const starsWrap = createBookRatingStars(book, currentRating);
+    controls.append(topControls, starsWrap);
+    tile.appendChild(controls);
+  }
+
+  return tile;
+}
+
+function resetGridDrilldown() {
+  state.openedGridFolderPath = null;
+  state.openedGridSeriesKey = null;
+}
+
+function collectFolderBooks(folderNode) {
+  if (!folderNode) return [];
+  const books = [];
+  for (const group of folderNode.groups || []) {
+    for (const book of group.books || []) {
+      books.push(book);
+    }
+  }
+  for (const child of folderNode.children || []) {
+    books.push(...collectFolderBooks(child));
+  }
+  return books;
+}
+
+function getParentGridFolderPath(currentPath, basePath = "") {
+  const parent = getParentHierarchyPath(currentPath);
+  const normBase = normalizeHierarchyPath(basePath);
+  if (
+    !parent ||
+    (normBase && parent.toLowerCase() === normBase.toLowerCase()) ||
+    splitHierarchyPath(parent).length <= splitHierarchyPath(normBase).length
+  ) {
+    return null;
+  }
+  return parent;
+}
+
+function createDrilldownBreadcrumbs(parentPath, basePath = "", { onNavigate }) {
+  const baseSegs = splitHierarchyPath(basePath);
+  const parentSegs = splitHierarchyPath(parentPath);
+
+  const nav = document.createElement("nav");
+  nav.className = "drilldown-breadcrumb";
+  nav.setAttribute("aria-label", "階層パンくず");
+
+  const items = [
+    {
+      label: baseSegs.length > 0 ? baseSegs[baseSegs.length - 1] : "本棚",
+      targetPath: null,
+    },
+  ];
+
+  for (let i = baseSegs.length; i < parentSegs.length; i += 1) {
+    items.push({
+      label: parentSegs[i],
+      targetPath: parentSegs.slice(0, i + 1).join("/"),
+    });
+  }
+
+  for (const item of items) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "drilldown-crumb-btn";
+    btn.textContent = item.label;
+    btn.addEventListener("click", () => onNavigate(item.targetPath));
+
+    const sep = document.createElement("span");
+    sep.className = "drilldown-crumb-sep";
+    sep.textContent = "/";
+
+    nav.append(btn, sep);
+  }
+
+  return nav;
+}
+
+function createFolderStackTile(folderNode) {
+  const allBooks = collectFolderBooks(folderNode);
+  const repBook = allBooks.find((b) => b.coverUrl) || allBooks[0];
+  const stats = computeGroupMetaStats({ books: allBooks });
+  const seriesCount = countFolderSeriesGroups(folderNode);
+
+  const tile = document.createElement("article");
+  tile.className = "cover-tile is-stack";
+  tile.title = `${folderNode.path}（${folderNode.totalBooks} 冊）\nクリックして階層を開く`;
+  tile.addEventListener("click", () => {
+    state.openedGridFolderPath = folderNode.path;
+    state.openedGridSeriesKey = null;
+    renderShelfView();
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  });
+
+  const media = document.createElement("div");
+  media.className = "cover-tile-media";
+  media.appendChild(createCoverImageOrPlaceholder(repBook, folderNode.name));
+
+  const countBadge = document.createElement("span");
+  countBadge.className = "cover-stack-count";
+  countBadge.textContent = `${folderNode.totalBooks} 冊`;
+  media.appendChild(countBadge);
+
+  if (stats.hasAnyStatus || stats.ratingCount > 0) {
+    const bottomBadges = document.createElement("div");
+    bottomBadges.className = "cover-bottom-badges";
+    if (stats.hasAnyStatus) {
+      const statusPill = document.createElement("span");
+      statusPill.className = `cover-status-pill ${stats.allFinished ? "finished" : "reading"}`;
+      statusPill.textContent = stats.allFinished
+        ? "全巻読了"
+        : `読了 ${stats.finishedCount}/${allBooks.length}`;
+      bottomBadges.appendChild(statusPill);
+    }
+    if (stats.ratingCount > 0) {
+      const ratingPill = document.createElement("span");
+      ratingPill.className = "cover-rating-pill";
+      ratingPill.textContent = `★${stats.avgRating.toFixed(1)}`;
+      bottomBadges.appendChild(ratingPill);
+    }
+    media.appendChild(bottomBadges);
+  }
+
+  const titleEl = document.createElement("h3");
+  titleEl.className = "cover-tile-title";
+  titleEl.textContent = folderNode.name;
+  titleEl.title = folderNode.path;
+
+  const subEl = document.createElement("div");
+  subEl.className = "cover-tile-sub";
+  const subParts = [`${folderNode.totalBooks} 冊`];
+  if (seriesCount > 0) {
+    subParts.push(`${seriesCount} シリーズ`);
+  }
+  if (folderNode.totalHighlights > 0) {
+    subParts.push(`ハイライト ${folderNode.totalHighlights}`);
+  }
+  subEl.textContent = subParts.join(" ・ ");
+  subEl.title = subEl.textContent;
+
+  tile.append(media, titleEl, subEl);
+  return tile;
+}
+
+function createSeriesStackTile(group, { currentFolderPath = "" } = {}) {
+  const repBook = group.books.find((b) => b.coverUrl) || group.books[0];
+  const seriesLabel = group.leafName || group.name;
+  const stats = computeGroupMetaStats(group);
+
+  const tile = document.createElement("article");
+  tile.className = "cover-tile is-stack";
+  tile.title = `${group.name}（${group.books.length} 冊）\nクリックして巻一覧を開く`;
+  tile.addEventListener("click", () => {
+    state.openedGridSeriesKey = group.key;
+    renderShelfView();
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  });
+
+  const media = document.createElement("div");
+  media.className = "cover-tile-media";
+  media.appendChild(createCoverImageOrPlaceholder(repBook, seriesLabel));
+
+  const countBadge = document.createElement("span");
+  countBadge.className = "cover-stack-count";
+  countBadge.textContent = `${group.books.length} 冊`;
+  media.appendChild(countBadge);
+
+  if (stats.hasAnyStatus || stats.ratingCount > 0) {
+    const bottomBadges = document.createElement("div");
+    bottomBadges.className = "cover-bottom-badges";
+    if (stats.hasAnyStatus) {
+      const statusPill = document.createElement("span");
+      statusPill.className = `cover-status-pill ${stats.allFinished ? "finished" : "reading"}`;
+      statusPill.textContent = stats.allFinished
+        ? "全巻読了"
+        : `読了 ${stats.finishedCount}/${group.books.length}`;
+      bottomBadges.appendChild(statusPill);
+    }
+    if (stats.ratingCount > 0) {
+      const ratingPill = document.createElement("span");
+      ratingPill.className = "cover-rating-pill";
+      ratingPill.textContent = `★${stats.avgRating.toFixed(1)}`;
+      bottomBadges.appendChild(ratingPill);
+    }
+    media.appendChild(bottomBadges);
+  }
+
+  const titleEl = document.createElement("h3");
+  titleEl.className = "cover-tile-title";
+  titleEl.textContent = seriesLabel;
+  titleEl.title = group.name;
+
+  const subEl = document.createElement("div");
+  subEl.className = "cover-tile-sub";
+  const subParts = [`${group.books.length} 冊`];
+  if (group.totalHighlights > 0) {
+    subParts.push(`ハイライト ${group.totalHighlights}`);
+  }
+  if (
+    group.parentPath &&
+    group.parentPath.toLowerCase() !== normalizeHierarchyPath(currentFolderPath).toLowerCase()
+  ) {
+    subParts.push(group.parentPath);
+  }
+  subEl.textContent = subParts.join(" ・ ");
+  subEl.title = subEl.textContent;
+
+  tile.append(media, titleEl, subEl);
+  return tile;
+}
+
+function appendCoverGroupItems(gridEl, group, { currentFolderPath = "" } = {}) {
+  if (group.isNoSeries) {
+    for (const book of group.books) {
+      gridEl.appendChild(createBookCoverTile(book));
+    }
+    return;
+  }
+  if (!group.isSeries && group.books.length === 1) {
+    gridEl.appendChild(createBookCoverTile(group.books[0]));
+    return;
+  }
+  gridEl.appendChild(createSeriesStackTile(group, { currentFolderPath }));
+}
+
+function renderCoverGridLevel(
+  gridEl,
+  folderNode,
+  sortBy = state.shelfSort,
+  { showDirectBookControls = false } = {}
+) {
+  const entries = [];
+  const normFolderPath = normalizeHierarchyPath(folderNode?.path || "").toLowerCase();
+
+  for (const child of folderNode?.children || []) {
+    const childBooks = collectFolderBooks(child);
+    const childStats = computeGroupMetaStats({ books: childBooks });
+    let metric = 0;
+    if (sortBy === "bookCount") metric = child.totalBooks || 0;
+    else if (sortBy === "highlightCount") metric = child.totalHighlights || 0;
+    else if (sortBy === "syncedAt") metric = child.latestSyncedAt || 0;
+    else if (sortBy === "rating") metric = childStats.avgRating || 0;
+
+    entries.push({
+      kind: "folder",
+      node: child,
+      name: child.name || "",
+      isNoSeries: false,
+      metric,
+    });
+  }
+
+  for (const group of folderNode?.groups || []) {
+    if (group.isNoSeries) {
+      for (const book of group.books || []) {
+        const meta = state.userMeta[book.asin];
+        let metric = 0;
+        if (sortBy === "bookCount") metric = 1;
+        else if (sortBy === "highlightCount") metric = state.highlights[book.asin]?.length || 0;
+        else if (sortBy === "syncedAt") metric = book.syncedAt || 0;
+        else if (sortBy === "rating") metric = normalizeRating(meta?.rating) || 0;
+
+        entries.push({
+          kind: "book",
+          book,
+          name: getEffectiveTitle(book, meta),
+          isNoSeries: true,
+          metric,
+        });
+      }
+      continue;
+    }
+
+    const isDirectFolderGroup =
+      Boolean(normFolderPath) &&
+      normalizeHierarchyPath(group.name).toLowerCase() === normFolderPath;
+    if (isDirectFolderGroup) {
+      for (const book of group.books || []) {
+        const meta = state.userMeta[book.asin];
+        let metric = 0;
+        if (sortBy === "bookCount") metric = 1;
+        else if (sortBy === "highlightCount") metric = state.highlights[book.asin]?.length || 0;
+        else if (sortBy === "syncedAt") metric = book.syncedAt || 0;
+        else if (sortBy === "rating") metric = normalizeRating(meta?.rating) || 0;
+
+        entries.push({
+          kind: "directBook",
+          book,
+          name: getEffectiveTitle(book, meta),
+          isNoSeries: false,
+          metric,
+        });
+      }
+      continue;
+    }
+
+    let metric = 0;
+    if (sortBy === "bookCount") metric = group.books.length;
+    else if (sortBy === "highlightCount") metric = group.totalHighlights || 0;
+    else if (sortBy === "syncedAt") metric = getGroupLatestSyncedAt(group);
+    else if (sortBy === "rating") metric = group.avgRating || 0;
+
+    entries.push({
+      kind: "group",
+      node: group,
+      name: group.leafName || group.name || "",
+      isNoSeries: false,
+      metric,
+    });
+  }
+
+  entries.sort((a, b) => {
+    if (sortBy === "seriesName") {
+      if (a.isNoSeries !== b.isNoSeries) return a.isNoSeries ? 1 : -1;
+      return compareJapaneseNatural(a.name, b.name);
+    }
+    if (b.metric !== a.metric) {
+      return b.metric - a.metric;
+    }
+    if (a.isNoSeries !== b.isNoSeries) return a.isNoSeries ? 1 : -1;
+    return compareJapaneseNatural(a.name, b.name);
+  });
+
+  for (const entry of entries) {
+    if (entry.kind === "folder") {
+      gridEl.appendChild(createFolderStackTile(entry.node));
+    } else if (entry.kind === "group") {
+      appendCoverGroupItems(gridEl, entry.node, { currentFolderPath: folderNode?.path || "" });
+    } else if (entry.kind === "directBook") {
+      gridEl.appendChild(
+        createBookCoverTile(entry.book, { showInlineControls: showDirectBookControls })
+      );
+    } else {
+      gridEl.appendChild(createBookCoverTile(entry.book));
+    }
+  }
+}
+
+function renderFolderDrilldownView(container, folderNode, { baseFolder, sortBy = state.shelfSort }) {
+  const allBooks = collectFolderBooks(folderNode);
+  const stats = computeGroupMetaStats({ books: allBooks });
+  const basePath = baseFolder?.path || "";
+  const parentFolderPath = getParentGridFolderPath(folderNode.path, basePath);
+
+  const header = document.createElement("div");
+  header.className = "series-drilldown-header";
+
+  const left = document.createElement("div");
+  left.className = "series-drilldown-left";
+
+  const backBtn = document.createElement("button");
+  backBtn.type = "button";
+  backBtn.className = "btn btn-small btn-secondary";
+  backBtn.textContent = parentFolderPath === null && !basePath ? "← 本棚に戻る" : "← 戻る";
+  backBtn.addEventListener("click", () => {
+    state.openedGridFolderPath = parentFolderPath;
+    state.openedGridSeriesKey = null;
+    renderShelfView();
+  });
+  left.appendChild(backBtn);
+
+  left.appendChild(
+    createDrilldownBreadcrumbs(getParentHierarchyPath(folderNode.path), basePath, {
+      onNavigate: (targetPath) => {
+        state.openedGridFolderPath = targetPath;
+        state.openedGridSeriesKey = null;
+        renderShelfView();
+      },
+    })
+  );
+
+  const titleEl = document.createElement("h2");
+  titleEl.className = "series-drilldown-title";
+  titleEl.textContent = folderNode.name;
+  left.appendChild(titleEl);
+
+  const countBadge = document.createElement("span");
+  countBadge.className = "series-badge";
+  countBadge.textContent = `${folderNode.totalBooks} 冊`;
+  left.appendChild(countBadge);
+
+  if (folderNode.totalHighlights > 0) {
+    const hlBadge = document.createElement("span");
+    hlBadge.className = "series-badge";
+    hlBadge.textContent = `ハイライト ${folderNode.totalHighlights}`;
+    left.appendChild(hlBadge);
+  }
+
+  if (stats.hasAnyStatus) {
+    const progBadge = document.createElement("span");
+    progBadge.className = `series-badge read-progress${stats.allFinished ? " complete" : ""}`;
+    progBadge.textContent = `読了 ${stats.finishedCount} / ${allBooks.length} 冊`;
+    left.appendChild(progBadge);
+  }
+
+  if (stats.ratingCount > 0) {
+    const avgBadge = document.createElement("span");
+    avgBadge.className = "series-badge rating-avg";
+    avgBadge.textContent = `★ ${stats.avgRating.toFixed(1)}`;
+    left.appendChild(avgBadge);
+  }
+
+  const actions = document.createElement("div");
+  actions.className = "series-actions";
+
+  const addFolderTagBtn = document.createElement("button");
+  addFolderTagBtn.type = "button";
+  addFolderTagBtn.className = "btn btn-small btn-ghost";
+  addFolderTagBtn.textContent = "一括タグ";
+  addFolderTagBtn.addEventListener("click", async () => {
+    const tag = await openInputDialog({
+      title: "階層フォルダにタグを一括追加",
+      description: `「${folderNode.path}」配下の ${folderNode.allAsins.length} 冊すべてにタグを追加します（/ で階層指定可）`,
+      placeholder: "例: 技術/基礎",
+      suggestions: collectTagSuggestions(),
+    });
+    const clean = normalizeHierarchyPath(tag || "");
+    if (!clean) return;
+    await bulkAddTag(folderNode.allAsins, clean);
+    await refreshStateAndRender();
+  });
+
+  const renameFolderBtn = document.createElement("button");
+  renameFolderBtn.type = "button";
+  renameFolderBtn.className = "btn btn-small btn-ghost";
+  renameFolderBtn.textContent = "階層名変更";
+  renameFolderBtn.addEventListener("click", async () => {
+    const nextPrefix = await openInputDialog({
+      title: "シリーズ階層名を変更",
+      description: `「${folderNode.path}」および配下の階層パスを一括変更します（空欄でこの階層を外す）`,
+      defaultValue: folderNode.path,
+      placeholder: "例: 技術書/ソフトウェア",
+      suggestions: collectSeriesSuggestions(),
+    });
+    if (nextPrefix === null) return;
+    await bulkRenameSeriesPrefix(folderNode.path, nextPrefix);
+    state.openedGridFolderPath = normalizeHierarchyPath(nextPrefix) || null;
+    await refreshStateAndRender();
+  });
+
+  const markFolderBtn = document.createElement("button");
+  markFolderBtn.type = "button";
+  markFolderBtn.className = "btn btn-small btn-ghost";
+  markFolderBtn.textContent = stats.allFinished ? "読了を解除" : "全巻読了";
+  markFolderBtn.addEventListener("click", async () => {
+    await bulkSetReadingStatus(
+      folderNode.allAsins,
+      stats.allFinished ? null : "finished"
+    );
+    await refreshStateAndRender();
+    showToast(
+      stats.allFinished ? "階層の読了状態を解除しました" : "階層内の書籍をすべて「読了」にしました"
+    );
+  });
+
+  actions.append(addFolderTagBtn, renameFolderBtn, markFolderBtn);
+  header.append(left, actions);
+
+  const grid = document.createElement("div");
+  grid.className = "cover-grid";
+  renderCoverGridLevel(grid, folderNode, sortBy, { showDirectBookControls: true });
+
+  container.append(header, grid);
+}
+
+function renderSeriesDrilldownView(container, group, { baseFolder = null } = {}) {
+  const stats = computeGroupMetaStats(group);
+  const basePath = baseFolder?.path || "";
+
+  const header = document.createElement("div");
+  header.className = "series-drilldown-header";
+
+  const left = document.createElement("div");
+  left.className = "series-drilldown-left";
+
+  const backBtn = document.createElement("button");
+  backBtn.type = "button";
+  backBtn.className = "btn btn-small btn-secondary";
+  backBtn.textContent = state.openedGridFolderPath ? "← 戻る" : "← 本棚に戻る";
+  backBtn.addEventListener("click", () => {
+    state.openedGridSeriesKey = null;
+    renderShelfView();
+  });
+  left.appendChild(backBtn);
+
+  if (
+    group.parentPath &&
+    splitHierarchyPath(group.parentPath).length > splitHierarchyPath(basePath).length
+  ) {
+    left.appendChild(
+      createDrilldownBreadcrumbs(group.parentPath, basePath, {
+        onNavigate: (targetPath) => {
+          state.openedGridSeriesKey = null;
+          state.openedGridFolderPath = targetPath;
+          renderShelfView();
+        },
+      })
+    );
+  }
+
+  const titleEl = document.createElement("h2");
+  titleEl.className = "series-drilldown-title";
+  titleEl.textContent = group.isNoSeries ? "シリーズなし" : group.leafName || group.name;
+  left.appendChild(titleEl);
+
+  appendSeriesMetaBadges(left, group, stats);
+
+  const actions = createSeriesActionButtons(group, stats);
+  header.append(left, actions);
+
+  const grid = document.createElement("div");
+  grid.className = "cover-grid drilldown-grid";
+  for (const book of group.books) {
+    grid.appendChild(createBookCoverTile(book, { showInlineControls: true }));
+  }
+
+  container.append(header, grid);
 }
 
 function createSeriesFolderElement(folder, sortBy = state.shelfSort) {
@@ -1534,11 +2257,17 @@ function renderShelfView() {
   container.replaceChildren();
 
   if (allBooks.length === 0) {
+    resetGridDrilldown();
+    state.currentGridBasePath = "";
+    renderViewModeToggle();
     container.appendChild(createEmptyLibraryState());
     return;
   }
 
   if (groups.length === 0) {
+    resetGridDrilldown();
+    state.currentGridBasePath = "";
+    renderViewModeToggle();
     const empty = document.createElement("div");
     empty.className = "empty-state";
     const h3 = document.createElement("h3");
@@ -1550,6 +2279,54 @@ function renderShelfView() {
     return;
   }
 
+  if (state.shelfViewMode === "grid") {
+    const folderTree = buildSeriesFolderTree(groups, { sortBy: state.shelfSort });
+    const baseFolder = state.selectedSeriesPrefix
+      ? findSeriesFolderNode(folderTree, state.selectedSeriesPrefix, { exact: false }) || folderTree
+      : folderTree;
+    state.currentGridBasePath = baseFolder.path || "";
+
+    let activeFolder = baseFolder;
+    if (state.openedGridFolderPath) {
+      const candidate = findSeriesFolderNode(folderTree, state.openedGridFolderPath, { exact: true });
+      if (
+        candidate &&
+        candidate.depth > baseFolder.depth &&
+        (!baseFolder.path || matchesHierarchyPrefix(candidate.path, baseFolder.path))
+      ) {
+        activeFolder = candidate;
+      } else {
+        state.openedGridFolderPath = null;
+      }
+    }
+
+    if (state.openedGridSeriesKey) {
+      const openedGroup = groups.find((g) => g.key === state.openedGridSeriesKey);
+      if (openedGroup) {
+        renderViewModeToggle();
+        renderSeriesDrilldownView(container, openedGroup, { baseFolder });
+        return;
+      }
+      state.openedGridSeriesKey = null;
+    }
+
+    renderViewModeToggle();
+    if (activeFolder !== baseFolder) {
+      renderFolderDrilldownView(container, activeFolder, {
+        baseFolder,
+        sortBy: state.shelfSort,
+      });
+      return;
+    }
+
+    const grid = document.createElement("div");
+    grid.className = "cover-grid";
+    renderCoverGridLevel(grid, baseFolder, state.shelfSort);
+    container.appendChild(grid);
+    return;
+  }
+
+  renderViewModeToggle();
   const folderTree = buildSeriesFolderTree(groups, { sortBy: state.shelfSort });
   renderFolderTreeContent(container, folderTree, state.shelfSort);
 }
@@ -1761,7 +2538,7 @@ function renderHighlightsView() {
 
     for (const tag of meta.tags || []) {
       const chip = document.createElement("span");
-      chip.className = "tag-chip";
+      chip.className = `tag-chip ${isAuthorTagPath(tag) ? "author-tag" : "custom-tag"}`;
       chip.textContent = `#${tag}`;
       sourceDiv.appendChild(chip);
     }
@@ -2327,6 +3104,7 @@ function bindEvents() {
 
   els.navShelfBtn.addEventListener("click", () => {
     state.activeView = "shelf";
+    resetGridDrilldown();
     renderAll();
   });
 
@@ -2338,12 +3116,14 @@ function bindEvents() {
   els.clearSeriesFilterBtn.addEventListener("click", () => {
     state.selectedSeriesPrefix = null;
     state.noSeriesOnly = false;
+    resetGridDrilldown();
     renderAll();
   });
 
   els.clearTagFilterBtn.addEventListener("click", () => {
     state.selectedTags.clear();
     state.untaggedOnly = false;
+    resetGridDrilldown();
     renderAll();
   });
 
@@ -2392,6 +3172,23 @@ function bindEvents() {
 
   els.shelfSortSelect.addEventListener("change", () => {
     state.shelfSort = els.shelfSortSelect.value;
+    renderShelfView();
+  });
+
+  els.shelfViewModeToggle.addEventListener("click", (e) => {
+    const btn = e.target.closest(".view-mode-btn[data-mode]");
+    if (!btn) return;
+    const mode = btn.dataset.mode === "grid" ? "grid" : "detail";
+    if (
+      state.shelfViewMode === mode &&
+      state.openedGridSeriesKey === null &&
+      state.openedGridFolderPath === null
+    ) {
+      return;
+    }
+    state.shelfViewMode = mode;
+    resetGridDrilldown();
+    saveViewMode(mode);
     renderShelfView();
   });
 
@@ -2490,6 +3287,7 @@ function bindEvents() {
   });
 
   els.exportJsonBtn.addEventListener("click", async () => {
+    els.utilityMenu.open = false;
     const payload = await exportBackup({ includeLibraryData: true });
     const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
     const url = URL.createObjectURL(blob);
@@ -2502,6 +3300,7 @@ function bindEvents() {
   });
 
   els.importJsonBtn.addEventListener("click", () => {
+    els.utilityMenu.open = false;
     els.importFileInput.click();
   });
 
@@ -2513,6 +3312,7 @@ function bindEvents() {
       const text = await file.text();
       const json = JSON.parse(text);
       await importBackup(json, { mode: "restore_all" });
+      await cleanupStoredBookTitles();
       await refreshStateAndRender();
       showToast("バックアップ JSON を復元しました");
     } catch (err) {
@@ -2521,6 +3321,7 @@ function bindEvents() {
   });
 
   els.clearAllBtn.addEventListener("click", async () => {
+    els.utilityMenu.open = false;
     if (!confirm("保存されている書籍・ハイライト・タグをすべて削除しますか？")) return;
     await clearAllData();
     state.selectedAsins.clear();
@@ -2530,13 +3331,57 @@ function bindEvents() {
     state.untaggedOnly = false;
     state.readingStatusFilter = "all";
     state.ratingFilter = "all";
+    resetGridDrilldown();
+    state.currentGridBasePath = "";
     await refreshStateAndRender();
     showToast("すべてのデータを削除しました");
   });
+
+  document.addEventListener("click", (e) => {
+    if (els.utilityMenu.open && !els.utilityMenu.contains(e.target)) {
+      els.utilityMenu.open = false;
+    }
+  });
+
+  document.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape") return;
+    if (els.utilityMenu.open) {
+      els.utilityMenu.open = false;
+      return;
+    }
+    if (
+      !els.inputDialog.open &&
+      !els.seriesEditDialog.open &&
+      state.activeView === "shelf" &&
+      state.shelfViewMode === "grid" &&
+      (state.openedGridSeriesKey || state.openedGridFolderPath)
+    ) {
+      if (state.openedGridSeriesKey) {
+        state.openedGridSeriesKey = null;
+      } else if (state.openedGridFolderPath) {
+        state.openedGridFolderPath = getParentGridFolderPath(
+          state.openedGridFolderPath,
+          state.currentGridBasePath || ""
+        );
+      }
+      renderShelfView();
+    }
+  });
+  window.addEventListener("resize", syncTopbarHeightVar);
+  if (typeof ResizeObserver === "function") {
+    const topbarEl = document.querySelector(".topbar");
+    if (topbarEl) {
+      const topbarObserver = new ResizeObserver(syncTopbarHeightVar);
+      topbarObserver.observe(topbarEl);
+    }
+  }
 }
 
+syncTopbarHeightVar();
 bindEvents();
 (async () => {
+  await cleanupStoredBookTitles();
   await syncAuthorTagsForAllBooks();
   await refreshStateAndRender();
+  syncTopbarHeightVar();
 })();

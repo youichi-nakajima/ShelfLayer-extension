@@ -11,6 +11,7 @@ import {
   parseAmazonJpProductPage,
   parseAmazonJpSearchPage,
   resolveJapaneseMetadataFromAmazon,
+  stripJapaneseEditionSuffix,
 } from "../lib/title-resolver.js";
 
 const SAMPLE_ROMANIZED_TITLE =
@@ -54,6 +55,40 @@ describe("title-resolver classifiers", () => {
       needsJapaneseTitleResolution({ asin: "B0ABCDEF12", title: "Designing Data-Intensive Applications" }),
       false
     );
+    assert.equal(
+      needsJapaneseTitleResolution({
+        asin: "B0ABCDEF12",
+        title: "guuguruanchigurabiti",
+        romanizedTitle: true,
+      }),
+      true
+    );
+    assert.equal(
+      needsJapaneseTitleResolution({
+        asin: "B0ABCDEF12",
+        title: "日本語タイトル",
+        romanizedTitle: true,
+      }),
+      false
+    );
+  });
+
+  it("strips trailing Japanese Edition suffixes safely", () => {
+    assert.equal(stripJapaneseEditionSuffix("Title (Japanese Edition)"), "Title");
+    assert.equal(stripJapaneseEditionSuffix("タイトル（Japanese Edition）"), "タイトル");
+    assert.equal(stripJapaneseEditionSuffix("Title [japanese edition]"), "Title");
+    assert.equal(stripJapaneseEditionSuffix("タイトル【　Japanese　Edition　】"), "タイトル");
+    assert.equal(
+      stripJapaneseEditionSuffix("Title (Japanese Edition) [Japanese Edition]"),
+      "Title"
+    );
+    assert.equal(
+      stripJapaneseEditionSuffix("Foo (Japanese Edition) Vol.2"),
+      "Foo (Japanese Edition) Vol.2"
+    );
+    assert.equal(stripJapaneseEditionSuffix("(Japanese Edition)"), "(Japanese Edition)");
+    assert.equal(stripJapaneseEditionSuffix(""), "");
+    assert.equal(stripJapaneseEditionSuffix(null), "");
   });
 });
 
@@ -372,5 +407,58 @@ describe("resolveJapaneseMetadataFromAmazon", () => {
 
     assert.equal(res.attempted, 1);
     assert.equal(res.aborted, true);
+  });
+
+  it("resolves books flagged with romanizedTitle and strips Japanese Edition suffix from resolved titles", async () => {
+    const res = await resolveJapaneseMetadataFromAmazon(
+      [
+        { asin: "B000000020", title: "romanized book", romanizedTitle: true },
+        { asin: "B000000021", title: "still romanized book", romanizedTitle: true },
+        { asin: "B000000022", title: "age gated book", romanizedTitle: true },
+      ],
+      {
+        delayMs: 0,
+        retryDelayMs: 0,
+        useSearchFallback: true,
+        fetchImpl: async (url) => {
+          if (url.includes("B000000020")) {
+            return {
+              ok: true,
+              status: 200,
+              text: async () => `<span id="productTitle">日本語タイトル20 (Japanese Edition)</span>`,
+            };
+          }
+          if (url.includes("B000000021")) {
+            return {
+              ok: true,
+              status: 200,
+              text: async () => `<span id="productTitle">still romanized book (Japanese Edition)</span>`,
+            };
+          }
+          if (url.includes("/dp/B000000022")) {
+            return {
+              ok: true,
+              status: 200,
+              text: async () => `<div id="black-curtain">18歳以上 はい、18歳以上です</div>`,
+            };
+          }
+          return {
+            ok: true,
+            status: 200,
+            text: async () =>
+              `<div data-asin="B000000022"><h2><span>検索結果タイトル22（Japanese Edition）</span></h2></div>`,
+          };
+        },
+      }
+    );
+
+    assert.equal(res.attempted, 3);
+    assert.equal(res.resolvedCount, 2);
+    assert.equal(res.failedCount, 1);
+    assert.equal(res.reasons.stillRomanized, 1);
+    assert.deepEqual(res.resolvedBooks, [
+      { asin: "B000000020", title: "日本語タイトル20" },
+      { asin: "B000000022", title: "検索結果タイトル22" },
+    ]);
   });
 });

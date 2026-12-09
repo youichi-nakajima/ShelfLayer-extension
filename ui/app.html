@@ -22,11 +22,16 @@
       <button type="button" class="btn btn-secondary" id="syncLibraryBtn">蔵書同期</button>
       <button type="button" class="btn btn-secondary hidden" id="syncLibraryFullBtn" title="全蔵書を最初から再取得します">蔵書同期（全件）</button>
       <button type="button" class="btn btn-secondary hidden" id="resolveTitlesBtn">日本語タイトル補完</button>
-      <div class="divider-v" aria-hidden="true"></div>
-      <button type="button" class="btn btn-ghost" id="exportJsonBtn">JSON書き出し</button>
-      <button type="button" class="btn btn-ghost" id="importJsonBtn">JSON読み込み</button>
+      <details class="menu-dropdown" id="utilityMenu">
+        <summary class="btn btn-secondary menu-trigger" aria-label="データ管理メニュー" title="バックアップ・データ管理">⋯</summary>
+        <div class="menu-popover" role="menu">
+          <button type="button" class="menu-item" id="exportJsonBtn" role="menuitem">JSON 書き出し</button>
+          <button type="button" class="menu-item" id="importJsonBtn" role="menuitem">JSON 読み込み</button>
+          <div class="menu-divider" role="separator"></div>
+          <button type="button" class="menu-item danger" id="clearAllBtn" role="menuitem">すべてのデータを削除</button>
+        </div>
+      </details>
       <input type="file" id="importFileInput" accept="application/json,.json" hidden />
-      <button type="button" class="btn btn-danger-ghost" id="clearAllBtn">全削除</button>
     </div>
   </header>
 
@@ -171,6 +176,10 @@
                 <option value="rating">評価順（★高い順）</option>
               </select>
             </label>
+            <div class="view-mode-toggle" id="shelfViewModeToggle" role="group" aria-label="本棚の表示形式">
+              <button type="button" class="view-mode-btn active" data-mode="detail">詳細</button>
+              <button type="button" class="view-mode-btn" data-mode="grid">表紙</button>
+            </div>
             <button type="button" class="btn btn-small btn-ghost" id="expandAllBtn">すべて展開</button>
             <button type="button" class="btn btn-small btn-ghost" id="collapseAllBtn">すべて折畳</button>
           </div>
