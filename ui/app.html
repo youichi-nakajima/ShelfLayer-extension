@@ -20,12 +20,12 @@
     <div class="topbar-actions">
       <button type="button" class="btn btn-primary" id="syncNotebookBtn">ハイライト同期</button>
       <button type="button" class="btn btn-secondary" id="syncLibraryBtn">蔵書同期</button>
+      <button type="button" class="btn btn-secondary hidden" id="syncLibraryFullBtn" title="全蔵書を最初から再取得します">蔵書同期（全件）</button>
       <button type="button" class="btn btn-secondary hidden" id="resolveTitlesBtn">日本語タイトル補完</button>
       <div class="divider-v" aria-hidden="true"></div>
       <button type="button" class="btn btn-ghost" id="exportJsonBtn">JSON書き出し</button>
       <button type="button" class="btn btn-ghost" id="importJsonBtn">JSON読み込み</button>
       <input type="file" id="importFileInput" accept="application/json,.json" hidden />
-      <button type="button" class="btn btn-ghost" id="seedDemoBtn">デモ読込</button>
       <button type="button" class="btn btn-danger-ghost" id="clearAllBtn">全削除</button>
     </div>
   </header>
@@ -72,6 +72,69 @@
         <div class="tree-list" id="tagFilterList"></div>
       </div>
 
+      <div class="sidebar-section" id="readingStatusSection">
+        <h2>読書状態</h2>
+        <div class="status-filter-list" id="readingStatusList">
+          <button type="button" class="status-filter-btn active" data-status="all">
+            <span>すべて</span>
+            <span class="count-pill" id="statusAllCount">0</span>
+          </button>
+          <button type="button" class="status-filter-btn" data-status="reading">
+            <span>読書中</span>
+            <span class="count-pill" id="statusReadingCount">0</span>
+          </button>
+          <button type="button" class="status-filter-btn" data-status="unread">
+            <span>積読</span>
+            <span class="count-pill" id="statusUnreadCount">0</span>
+          </button>
+          <button type="button" class="status-filter-btn" data-status="finished">
+            <span>読了</span>
+            <span class="count-pill" id="statusFinishedCount">0</span>
+          </button>
+          <button type="button" class="status-filter-btn" data-status="paused">
+            <span>読み止し</span>
+            <span class="count-pill" id="statusPausedCount">0</span>
+          </button>
+          <button type="button" class="status-filter-btn" data-status="unset">
+            <span>未設定</span>
+            <span class="count-pill" id="statusUnsetCount">0</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="sidebar-section" id="ratingFilterSection">
+        <div class="sidebar-section-header">
+          <h2>評価（★）</h2>
+          <button type="button" class="text-link hidden" id="clearRatingFilterBtn">解除</button>
+        </div>
+        <div class="rating-filter-grid" id="ratingFilterList">
+          <button type="button" class="rating-filter-btn" data-rating="5">
+            <span>★5</span>
+            <span class="count-pill" id="rating5Count">0</span>
+          </button>
+          <button type="button" class="rating-filter-btn" data-rating="4">
+            <span>★4</span>
+            <span class="count-pill" id="rating4Count">0</span>
+          </button>
+          <button type="button" class="rating-filter-btn" data-rating="3">
+            <span>★3</span>
+            <span class="count-pill" id="rating3Count">0</span>
+          </button>
+          <button type="button" class="rating-filter-btn" data-rating="2">
+            <span>★2</span>
+            <span class="count-pill" id="rating2Count">0</span>
+          </button>
+          <button type="button" class="rating-filter-btn" data-rating="1">
+            <span>★1</span>
+            <span class="count-pill" id="rating1Count">0</span>
+          </button>
+          <button type="button" class="rating-filter-btn" data-rating="unrated">
+            <span>未評価</span>
+            <span class="count-pill" id="ratingUnratedCount">0</span>
+          </button>
+        </div>
+      </div>
+
       <div class="sidebar-section" id="shelfOptionsSection">
         <h2>表示オプション</h2>
         <label class="checkbox-row">
@@ -105,6 +168,7 @@
                 <option value="bookCount">冊数順</option>
                 <option value="highlightCount">ハイライト数順</option>
                 <option value="syncedAt">同期日時順</option>
+                <option value="rating">評価順（★高い順）</option>
               </select>
             </label>
             <button type="button" class="btn btn-small btn-ghost" id="expandAllBtn">すべて展開</button>
@@ -117,6 +181,7 @@
           <div class="bulk-actions">
             <button type="button" class="btn btn-small btn-secondary" id="bulkMergeSeriesBtn">選択本をシリーズにまとめる</button>
             <button type="button" class="btn btn-small btn-secondary" id="bulkAddTagBtn">タグを一括追加</button>
+            <button type="button" class="btn btn-small btn-secondary" id="bulkMarkFinishedBtn">選択本を読了にする</button>
             <button type="button" class="btn btn-small btn-ghost" id="bulkClearBtn">選択解除</button>
           </div>
         </div>
@@ -212,7 +277,7 @@
           type="text"
           id="seriesEditVolumeField"
           class="input modal-input"
-          placeholder="例: 1, 2.5, 第3巻, 上, 外伝（空欄で自動判定）"
+          placeholder="例: 1, 2.5, 第3巻, 上, 一, Ⅲ, 春, 外伝（空欄で自動判定）"
           autocomplete="off"
         />
         <p class="modal-hint" id="seriesEditVolumeHint"></p>

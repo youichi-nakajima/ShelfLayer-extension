@@ -1,3 +1,4 @@
+import { syncLibraryDirectly, syncNotebookDirectly } from "../lib/direct-sync.js";
 import { buildKindleReaderUrl } from "../lib/kindle-links.js";
 import {
   buildAuthorTags,
@@ -15,22 +16,28 @@ import {
   groupBooksBySeries,
   parseManualVolumeInput,
 } from "../lib/series.js";
+import { compareJapaneseNatural } from "../lib/natural-sort.js";
 import {
   needsJapaneseTitleResolution,
   resolveJapaneseMetadataFromAmazon,
 } from "../lib/title-resolver.js";
 import {
+  READING_STATUS_LABELS,
+  normalizeRating,
+  normalizeReadingStatus,
+} from "../lib/reading-progress.js";
+import {
   bulkAddTag,
   bulkRenameSeriesPrefix,
   bulkRenameTagPrefix,
   bulkSetCustomSeries,
+  bulkSetReadingStatus,
   clearAllData,
   exportBackup,
   importBackup,
   loadAllState,
   mergeSyncedBooks,
   mergeSyncedHighlights,
-  seedDemoData,
   syncAuthorTagsForAllBooks,
   updateBookMeta,
 } from "../lib/storage.js";
@@ -49,6 +56,8 @@ const state = {
   noSeriesOnly: false,
   selectedTags: new Set(),
   untaggedOnly: false,
+  readingStatusFilter: "all",
+  ratingFilter: "all",
   onlySeries: false,
   onlyWithHighlights: false,
 
@@ -65,7 +74,9 @@ const state = {
 
   syncing: false,
   syncTabId: null,
+  syncTabCreatedBySync: false,
   syncSource: null,
+  syncMode: null,
   syncAbortController: null,
 };
 
@@ -73,11 +84,11 @@ const els = {
   syncSummaryText: document.getElementById("syncSummaryText"),
   syncNotebookBtn: document.getElementById("syncNotebookBtn"),
   syncLibraryBtn: document.getElementById("syncLibraryBtn"),
+  syncLibraryFullBtn: document.getElementById("syncLibraryFullBtn"),
   resolveTitlesBtn: document.getElementById("resolveTitlesBtn"),
   exportJsonBtn: document.getElementById("exportJsonBtn"),
   importJsonBtn: document.getElementById("importJsonBtn"),
   importFileInput: document.getElementById("importFileInput"),
-  seedDemoBtn: document.getElementById("seedDemoBtn"),
   clearAllBtn: document.getElementById("clearAllBtn"),
 
   syncBanner: document.getElementById("syncBanner"),
@@ -95,6 +106,23 @@ const els = {
   seriesTreeList: document.getElementById("seriesTreeList"),
   clearTagFilterBtn: document.getElementById("clearTagFilterBtn"),
   tagFilterList: document.getElementById("tagFilterList"),
+  readingStatusSection: document.getElementById("readingStatusSection"),
+  readingStatusList: document.getElementById("readingStatusList"),
+  statusAllCount: document.getElementById("statusAllCount"),
+  statusReadingCount: document.getElementById("statusReadingCount"),
+  statusUnreadCount: document.getElementById("statusUnreadCount"),
+  statusFinishedCount: document.getElementById("statusFinishedCount"),
+  statusPausedCount: document.getElementById("statusPausedCount"),
+  statusUnsetCount: document.getElementById("statusUnsetCount"),
+  ratingFilterSection: document.getElementById("ratingFilterSection"),
+  clearRatingFilterBtn: document.getElementById("clearRatingFilterBtn"),
+  ratingFilterList: document.getElementById("ratingFilterList"),
+  rating5Count: document.getElementById("rating5Count"),
+  rating4Count: document.getElementById("rating4Count"),
+  rating3Count: document.getElementById("rating3Count"),
+  rating2Count: document.getElementById("rating2Count"),
+  rating1Count: document.getElementById("rating1Count"),
+  ratingUnratedCount: document.getElementById("ratingUnratedCount"),
   shelfOptionsSection: document.getElementById("shelfOptionsSection"),
   onlySeriesCheck: document.getElementById("onlySeriesCheck"),
   onlyWithHighlightsCheck: document.getElementById("onlyWithHighlightsCheck"),
@@ -108,6 +136,7 @@ const els = {
   bulkSelectedCount: document.getElementById("bulkSelectedCount"),
   bulkMergeSeriesBtn: document.getElementById("bulkMergeSeriesBtn"),
   bulkAddTagBtn: document.getElementById("bulkAddTagBtn"),
+  bulkMarkFinishedBtn: document.getElementById("bulkMarkFinishedBtn"),
   bulkClearBtn: document.getElementById("bulkClearBtn"),
   shelfListContainer: document.getElementById("shelfListContainer"),
 
@@ -163,7 +192,7 @@ function collectTagSuggestions() {
       }
     }
   }
-  return Array.from(set).sort((a, b) => a.localeCompare(b, "ja"));
+  return Array.from(set).sort((a, b) => compareJapaneseNatural(a, b));
 }
 
 function collectSeriesSuggestions() {
@@ -176,7 +205,7 @@ function collectSeriesSuggestions() {
       set.add(i < segs.length ? `${prefix}/` : prefix);
     }
   }
-  return Array.from(set).sort((a, b) => a.localeCompare(b, "ja"));
+  return Array.from(set).sort((a, b) => compareJapaneseNatural(a, b));
 }
 
 function openInputDialog({
@@ -355,6 +384,22 @@ function bookMatchesSeriesFilter(book) {
   return matchesHierarchyPrefix(effective, state.selectedSeriesPrefix);
 }
 
+function bookMatchesReadingStatus(book) {
+  if (state.readingStatusFilter === "all") return true;
+  const status = normalizeReadingStatus(state.userMeta[book?.asin]?.readingStatus);
+  if (state.readingStatusFilter === "unset") return status === null;
+  return status === state.readingStatusFilter;
+}
+
+function bookMatchesRatingFilter(book) {
+  if (state.ratingFilter === "all") return true;
+  const rating = normalizeRating(state.userMeta[book?.asin]?.rating);
+  if (state.ratingFilter === "unrated") return rating === null;
+  const target = normalizeRating(state.ratingFilter);
+  if (target !== null) return rating === target;
+  return true;
+}
+
 function getAllBooksArray() {
   return Object.values(state.books);
 }
@@ -381,16 +426,89 @@ async function refreshStateAndRender() {
   renderAll();
 }
 
+function renderReadingStatusFilter() {
+  const allBooks = getAllBooksArray();
+  let readingCount = 0;
+  let unreadCount = 0;
+  let finishedCount = 0;
+  let pausedCount = 0;
+  let unsetCount = 0;
+
+  for (const book of allBooks) {
+    const status = normalizeReadingStatus(state.userMeta[book.asin]?.readingStatus);
+    if (status === "reading") readingCount += 1;
+    else if (status === "unread") unreadCount += 1;
+    else if (status === "finished") finishedCount += 1;
+    else if (status === "paused") pausedCount += 1;
+    else unsetCount += 1;
+  }
+
+  els.statusAllCount.textContent = String(allBooks.length);
+  els.statusReadingCount.textContent = String(readingCount);
+  els.statusUnreadCount.textContent = String(unreadCount);
+  els.statusFinishedCount.textContent = String(finishedCount);
+  els.statusPausedCount.textContent = String(pausedCount);
+  els.statusUnsetCount.textContent = String(unsetCount);
+
+  for (const btn of els.readingStatusList.querySelectorAll(".status-filter-btn[data-status]")) {
+    btn.classList.toggle("active", btn.dataset.status === state.readingStatusFilter);
+  }
+}
+
+function renderRatingFilter() {
+  const allBooks = getAllBooksArray();
+  let c5 = 0;
+  let c4 = 0;
+  let c3 = 0;
+  let c2 = 0;
+  let c1 = 0;
+  let cUnrated = 0;
+
+  for (const book of allBooks) {
+    const rating = normalizeRating(state.userMeta[book.asin]?.rating);
+    if (rating === null) cUnrated += 1;
+    else if (rating === 5) c5 += 1;
+    else if (rating === 4) c4 += 1;
+    else if (rating === 3) c3 += 1;
+    else if (rating === 2) c2 += 1;
+    else if (rating === 1) c1 += 1;
+  }
+
+  els.rating5Count.textContent = String(c5);
+  els.rating4Count.textContent = String(c4);
+  els.rating3Count.textContent = String(c3);
+  els.rating2Count.textContent = String(c2);
+  els.rating1Count.textContent = String(c1);
+  els.ratingUnratedCount.textContent = String(cUnrated);
+  els.clearRatingFilterBtn.classList.toggle("hidden", state.ratingFilter === "all");
+
+  for (const btn of els.ratingFilterList.querySelectorAll(".rating-filter-btn[data-rating]")) {
+    btn.classList.toggle("active", btn.dataset.rating === state.ratingFilter);
+  }
+}
+
 function renderAll() {
   renderHeaderStats();
   renderSidebarSeriesTree();
   renderSidebarTags();
+  renderReadingStatusFilter();
+  renderRatingFilter();
   renderViewToggle();
   if (state.activeView === "shelf") {
     renderShelfView();
   } else {
     renderHighlightsView();
   }
+}
+
+function getKnownLibraryAsins() {
+  return Object.values(state.books)
+    .filter((b) => b?.sources?.library && typeof b.asin === "string" && !b.asin.startsWith("DEMO"))
+    .map((b) => b.asin);
+}
+
+function canIncrementalLibrarySync() {
+  return Boolean(state.syncLog.lastLibrarySyncAt) && getKnownLibraryAsins().length > 0;
 }
 
 function renderHeaderStats() {
@@ -411,6 +529,14 @@ function renderHeaderStats() {
   els.resolveTitlesBtn.textContent = `日本語タイトル補完 (${unresolvedCount})`;
   els.resolveTitlesBtn.disabled = state.syncing;
 
+  const canInc = canIncrementalLibrarySync();
+  els.syncLibraryBtn.textContent = canInc ? "蔵書同期（差分）" : "蔵書同期";
+  els.syncLibraryBtn.title = canInc
+    ? "新着の蔵書だけを高速に差分同期します"
+    : "Kindle ライブラリから全蔵書を取得します";
+  els.syncLibraryFullBtn.classList.toggle("hidden", !canInc);
+  els.syncLibraryFullBtn.disabled = state.syncing;
+
   els.syncNotebookBtn.disabled = state.syncing;
   els.syncLibraryBtn.disabled = state.syncing;
 }
@@ -421,6 +547,8 @@ function renderViewToggle() {
   els.navHighlightsBtn.classList.toggle("active", !isShelf);
   els.shelfView.classList.toggle("hidden", !isShelf);
   els.highlightsView.classList.toggle("hidden", isShelf);
+  els.readingStatusSection.classList.toggle("hidden", !isShelf);
+  els.ratingFilterSection.classList.toggle("hidden", !isShelf);
   els.shelfOptionsSection.classList.toggle("hidden", !isShelf);
 }
 
@@ -716,7 +844,7 @@ function createBookCard(book) {
   card.className = `book-card${state.selectedAsins.has(book.asin) ? " selected" : ""}`;
   card.title = "ダブルクリックで Kindle Cloud Reader (Web) で開く";
   card.addEventListener("dblclick", (e) => {
-    if (e.target.closest("button, input, a, .tag-chip")) return;
+    if (e.target.closest("button, input, select, a, .tag-chip")) return;
     openBookInKindleWeb(book);
   });
 
@@ -767,6 +895,59 @@ function createBookCard(book) {
   const authorsEl = document.createElement("div");
   authorsEl.className = "book-authors";
   authorsEl.textContent = book.authors?.length ? book.authors.join(" / ") : "著者不明";
+
+  const statusRatingRow = document.createElement("div");
+  statusRatingRow.className = "book-status-rating-row";
+
+  const currentStatus = normalizeReadingStatus(meta.readingStatus);
+  const statusSelect = document.createElement("select");
+  statusSelect.className = `reading-status-select ${currentStatus || "unset"}`;
+  statusSelect.setAttribute("aria-label", `${displayTitle} の読書状態`);
+  for (const [val, label] of [
+    ["", "未設定"],
+    ["reading", READING_STATUS_LABELS.reading],
+    ["unread", READING_STATUS_LABELS.unread],
+    ["finished", READING_STATUS_LABELS.finished],
+    ["paused", READING_STATUS_LABELS.paused],
+  ]) {
+    const opt = document.createElement("option");
+    opt.value = val;
+    opt.textContent = label;
+    statusSelect.appendChild(opt);
+  }
+  statusSelect.value = currentStatus || "";
+  statusSelect.addEventListener("click", (e) => e.stopPropagation());
+  statusSelect.addEventListener("dblclick", (e) => e.stopPropagation());
+  statusSelect.addEventListener("change", async () => {
+    const nextStatus = normalizeReadingStatus(statusSelect.value);
+    await updateBookMeta(book.asin, { readingStatus: nextStatus });
+    await refreshStateAndRender();
+  });
+
+  const starsWrap = document.createElement("div");
+  starsWrap.className = "rating-stars";
+  const currentRating = normalizeRating(meta.rating);
+  for (let star = 1; star <= 5; star += 1) {
+    const filled = currentRating !== null && star <= currentRating;
+    const starBtn = document.createElement("button");
+    starBtn.type = "button";
+    starBtn.className = `star-btn${filled ? " filled" : ""}`;
+    starBtn.textContent = filled ? "★" : "☆";
+    starBtn.setAttribute("aria-label", `★${star} を設定`);
+    starBtn.title =
+      currentRating === star
+        ? `★${star}（クリックで評価を解除）`
+        : `★${star} に評価`;
+    starBtn.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      const nextRating = currentRating === star ? null : star;
+      await updateBookMeta(book.asin, { rating: nextRating });
+      await refreshStateAndRender();
+    });
+    starsWrap.appendChild(starBtn);
+  }
+
+  statusRatingRow.append(statusSelect, starsWrap);
 
   const tagsRow = document.createElement("div");
   tagsRow.className = "book-tags";
@@ -885,7 +1066,7 @@ function createBookCard(book) {
   });
 
   footer.append(hlBtn, seriesBtn);
-  body.append(topRow, authorsEl, tagsRow, footer);
+  body.append(topRow, authorsEl, statusRatingRow, tagsRow, footer);
   card.append(coverCol, body);
   return card;
 }
@@ -956,6 +1137,47 @@ function createSeriesGroupElement(group) {
     toggleBtn.appendChild(customBadge);
   }
 
+  let finishedCount = 0;
+  let readingCount = 0;
+  let hasAnyStatus = false;
+  let ratingSum = 0;
+  let ratingCount = 0;
+  for (const b of group.books) {
+    const m = state.userMeta[b.asin];
+    const st = normalizeReadingStatus(m?.readingStatus);
+    if (st !== null) {
+      hasAnyStatus = true;
+      if (st === "finished") finishedCount += 1;
+      else if (st === "reading") readingCount += 1;
+    }
+    const r = normalizeRating(m?.rating);
+    if (r !== null) {
+      ratingSum += r;
+      ratingCount += 1;
+    }
+  }
+  const allFinished = group.books.length > 0 && finishedCount === group.books.length;
+
+  if ((group.isSeries || group.books.length >= 2) && hasAnyStatus) {
+    const progBadge = document.createElement("span");
+    progBadge.className = `series-badge read-progress${allFinished ? " complete" : ""}`;
+    progBadge.textContent = `読了 ${finishedCount} / ${group.books.length} 冊`;
+    progBadge.title =
+      readingCount > 0
+        ? `読了 ${finishedCount} 冊 / 読書中 ${readingCount} 冊`
+        : `読了 ${finishedCount} / ${group.books.length} 冊`;
+    toggleBtn.appendChild(progBadge);
+  }
+
+  if ((group.isSeries || group.books.length >= 2) && ratingCount > 0) {
+    const avg = ratingSum / ratingCount;
+    const avgBadge = document.createElement("span");
+    avgBadge.className = "series-badge rating-avg";
+    avgBadge.textContent = `★ ${avg.toFixed(1)}`;
+    avgBadge.title = `評価平均 ★${avg.toFixed(2)}（${ratingCount} 冊評価済み）`;
+    toggleBtn.appendChild(avgBadge);
+  }
+
   if (group.isSeries) {
     toggleBtn.addEventListener("click", () => {
       if (state.collapsedSeries.has(group.key)) {
@@ -1019,6 +1241,24 @@ function createSeriesGroupElement(group) {
     actions.appendChild(renameSeriesBtn);
   }
 
+  if (group.isSeries || group.books.length >= 2) {
+    const markSeriesBtn = document.createElement("button");
+    markSeriesBtn.type = "button";
+    markSeriesBtn.className = "btn btn-small btn-ghost";
+    markSeriesBtn.textContent = allFinished ? "読了を解除" : "全巻読了";
+    markSeriesBtn.addEventListener("click", async () => {
+      await bulkSetReadingStatus(
+        group.books.map((b) => b.asin),
+        allFinished ? null : "finished"
+      );
+      await refreshStateAndRender();
+      showToast(
+        allFinished ? "シリーズの読了状態を解除しました" : "シリーズをすべて「読了」にしました"
+      );
+    });
+    actions.appendChild(markSeriesBtn);
+  }
+
   header.append(toggleBtn, actions);
 
   const grid = document.createElement("div");
@@ -1031,7 +1271,16 @@ function createSeriesGroupElement(group) {
   return section;
 }
 
-function createSeriesFolderElement(folder) {
+function getGroupLatestSyncedAt(group) {
+  let maxTs = 0;
+  for (const b of group?.books || []) {
+    const ts = b?.syncedAt || 0;
+    if (ts > maxTs) maxTs = ts;
+  }
+  return maxTs;
+}
+
+function createSeriesFolderElement(folder, sortBy = state.shelfSort) {
   const folderKey = folder.path.toLowerCase();
   const isCollapsed = state.collapsedSeriesFolders.has(folderKey);
 
@@ -1118,18 +1367,70 @@ function createSeriesFolderElement(folder) {
 
   const body = document.createElement("div");
   body.className = "series-folder-body";
-  renderFolderTreeContent(body, folder);
+  renderFolderTreeContent(body, folder, sortBy);
 
   section.append(header, body);
   return section;
 }
 
-function renderFolderTreeContent(container, folderNode) {
-  for (const childFolder of folderNode.children || []) {
-    container.appendChild(createSeriesFolderElement(childFolder));
+function getTreeItemSortMetric(item, kind, sortBy) {
+  if (sortBy === "syncedAt") {
+    return kind === "folder" ? item.latestSyncedAt || 0 : getGroupLatestSyncedAt(item);
   }
-  for (const group of folderNode.groups || []) {
-    container.appendChild(createSeriesGroupElement(group));
+  if (sortBy === "bookCount") {
+    return kind === "folder" ? item.totalBooks || 0 : item.books.length;
+  }
+  if (sortBy === "highlightCount") {
+    return kind === "folder" ? item.totalHighlights || 0 : item.totalHighlights || 0;
+  }
+  if (sortBy === "rating") {
+    return kind === "folder" ? item.maxRating || 0 : item.avgRating || 0;
+  }
+  return 0;
+}
+
+function renderFolderTreeContent(container, folderNode, sortBy = state.shelfSort) {
+  if (sortBy === "seriesName") {
+    for (const childFolder of folderNode.children || []) {
+      container.appendChild(createSeriesFolderElement(childFolder, sortBy));
+    }
+    for (const group of folderNode.groups || []) {
+      container.appendChild(createSeriesGroupElement(group));
+    }
+    return;
+  }
+
+  const entries = [
+    ...(folderNode.children || []).map((node) => ({
+      kind: "folder",
+      node,
+      name: node.name || "",
+      metric: getTreeItemSortMetric(node, "folder", sortBy),
+    })),
+    ...(folderNode.groups || []).map((node) => ({
+      kind: "group",
+      node,
+      name: node.isNoSeries ? "" : node.leafName || node.name || "",
+      metric: getTreeItemSortMetric(node, "group", sortBy),
+    })),
+  ];
+
+  entries.sort((a, b) => {
+    if (b.metric !== a.metric) {
+      return b.metric - a.metric;
+    }
+    if (a.kind !== b.kind) {
+      return a.kind === "folder" ? -1 : 1;
+    }
+    return compareJapaneseNatural(a.name, b.name);
+  });
+
+  for (const entry of entries) {
+    if (entry.kind === "folder") {
+      container.appendChild(createSeriesFolderElement(entry.node, sortBy));
+    } else {
+      container.appendChild(createSeriesGroupElement(entry.node));
+    }
   }
 }
 
@@ -1141,6 +1442,8 @@ function renderShelfView() {
   const filteredBooks = allBooks.filter((book) => {
     if (!bookMatchesSeriesFilter(book)) return false;
     if (!bookMatchesTagFilter(book.asin)) return false;
+    if (!bookMatchesReadingStatus(book)) return false;
+    if (!bookMatchesRatingFilter(book)) return false;
     if (state.onlyWithHighlights && !(state.highlights[book.asin]?.length > 0)) {
       return false;
     }
@@ -1165,24 +1468,67 @@ function renderShelfView() {
   if (state.onlySeries) {
     groups = groups.filter((g) => g.isSeries);
   }
+  for (const g of groups) {
+    let sum = 0;
+    let count = 0;
+    for (const b of g.books) {
+      const r = normalizeRating(state.userMeta[b.asin]?.rating);
+      if (r !== null) {
+        sum += r;
+        count += 1;
+      }
+    }
+    g.avgRating = count > 0 ? sum / count : 0;
+  }
 
   groups.sort((a, b) => {
     if (state.shelfSort === "bookCount") {
-      return b.books.length - a.books.length || a.name.localeCompare(b.name, "ja");
+      return b.books.length - a.books.length || compareJapaneseNatural(a.name, b.name);
     }
     if (state.shelfSort === "highlightCount") {
-      return b.totalHighlights - a.totalHighlights || a.name.localeCompare(b.name, "ja");
+      return b.totalHighlights - a.totalHighlights || compareJapaneseNatural(a.name, b.name);
     }
     if (state.shelfSort === "syncedAt") {
-      const aMax = Math.max(...a.books.map((x) => x.syncedAt || 0));
-      const bMax = Math.max(...b.books.map((x) => x.syncedAt || 0));
-      return bMax - aMax;
+      return (
+        getGroupLatestSyncedAt(b) - getGroupLatestSyncedAt(a) ||
+        compareJapaneseNatural(a.name, b.name)
+      );
+    }
+    if (state.shelfSort === "rating") {
+      return (b.avgRating || 0) - (a.avgRating || 0) || compareJapaneseNatural(a.name, b.name);
     }
     if (a.isNoSeries !== b.isNoSeries) {
       return a.isNoSeries ? 1 : -1;
     }
-    return a.name.localeCompare(b.name, "ja");
+    return compareJapaneseNatural(a.name, b.name);
   });
+
+  if (state.shelfSort === "syncedAt" || state.shelfSort === "rating") {
+    for (const group of groups) {
+      if (group.isNoSeries && group.books.length > 1) {
+        if (state.shelfSort === "rating") {
+          group.books.sort(
+            (a, b) =>
+              (normalizeRating(state.userMeta[b.asin]?.rating) || 0) -
+                (normalizeRating(state.userMeta[a.asin]?.rating) || 0) ||
+              compareJapaneseNatural(
+                getEffectiveTitle(a, state.userMeta[a.asin]),
+                getEffectiveTitle(b, state.userMeta[b.asin])
+              )
+          );
+        } else {
+          group.books.sort(
+            (a, b) =>
+              (b.syncedAt || 0) - (a.syncedAt || 0) ||
+              compareJapaneseNatural(
+                getEffectiveTitle(a, state.userMeta[a.asin]),
+                getEffectiveTitle(b, state.userMeta[b.asin])
+              )
+          );
+        }
+      }
+    }
+  }
 
   const container = els.shelfListContainer;
   container.replaceChildren();
@@ -1204,8 +1550,8 @@ function renderShelfView() {
     return;
   }
 
-  const folderTree = buildSeriesFolderTree(groups);
-  renderFolderTreeContent(container, folderTree);
+  const folderTree = buildSeriesFolderTree(groups, { sortBy: state.shelfSort });
+  renderFolderTreeContent(container, folderTree, state.shelfSort);
 }
 
 function createEmptyLibraryState() {
@@ -1217,7 +1563,7 @@ function createEmptyLibraryState() {
 
   const p = document.createElement("p");
   p.textContent =
-    "ブラウザで Kindle（read.amazon.co.jp）にログインした状態で「ハイライト同期」または「蔵書同期」を押すか、「デモ読込」で動作を確認できます。";
+    "ブラウザで Kindle（read.amazon.co.jp）にログインした状態で「ハイライト同期」または「蔵書同期」を押すと読み込みが始まります。";
 
   const actions = document.createElement("div");
   actions.className = "empty-actions";
@@ -1228,13 +1574,13 @@ function createEmptyLibraryState() {
   nbBtn.textContent = "ハイライト同期を始める";
   nbBtn.addEventListener("click", () => startSync("notebook"));
 
-  const demoBtn = document.createElement("button");
-  demoBtn.type = "button";
-  demoBtn.className = "btn btn-secondary";
-  demoBtn.textContent = "デモデータを読み込む";
-  demoBtn.addEventListener("click", handleSeedDemo);
+  const libBtn = document.createElement("button");
+  libBtn.type = "button";
+  libBtn.className = "btn btn-secondary";
+  libBtn.textContent = "蔵書同期を始める";
+  libBtn.addEventListener("click", () => startSync("library", { forceFullSync: false }));
 
-  actions.append(nbBtn, demoBtn);
+  actions.append(nbBtn, libBtn);
   empty.append(h3, p, actions);
   return empty;
 }
@@ -1252,9 +1598,9 @@ function populateHighlightBookOptions() {
   const booksWithHighlights = getAllBooksArray()
     .filter((b) => (state.highlights[b.asin]?.length || 0) > 0)
     .sort((a, b) =>
-      getEffectiveTitle(a, state.userMeta[a.asin]).localeCompare(
-        getEffectiveTitle(b, state.userMeta[b.asin]),
-        "ja"
+      compareJapaneseNatural(
+        getEffectiveTitle(a, state.userMeta[a.asin]),
+        getEffectiveTitle(b, state.userMeta[b.asin])
       )
     );
 
@@ -1374,7 +1720,7 @@ function renderHighlightsView() {
     const p = document.createElement("p");
     p.textContent =
       getTotalHighlightCount() === 0
-        ? "「ハイライト同期」または「デモ読込」を実行すると一覧表示されます。"
+        ? "「ハイライト同期」を実行すると一覧表示されます。"
         : "検索条件や色・タグフィルタを見直してください。";
     empty.append(h3, p);
     container.appendChild(empty);
@@ -1437,21 +1783,42 @@ function renderHighlightsView() {
 
 /* ---------------- Kindle 同期オーケストレーション ---------------- */
 
-function setSyncUiState(active, { source = null, message = "", current = 0, total = null } = {}) {
+function closeManagedSyncTab() {
+  const tabId = state.syncTabId;
+  const shouldClose = state.syncTabCreatedBySync;
+  state.syncTabId = null;
+  state.syncTabCreatedBySync = false;
+  if (shouldClose && typeof tabId === "number") {
+    chrome.tabs.remove(tabId).catch(() => {});
+  }
+}
+
+function setSyncUiState(active, { source = null, mode = null, message = "", current = 0, total = null } = {}) {
   state.syncing = active;
   if (!active) {
     state.syncTabId = null;
+    state.syncTabCreatedBySync = false;
     state.syncSource = null;
+    state.syncMode = null;
     state.syncAbortController = null;
-  } else if (source) {
-    state.syncSource = source;
+  } else {
+    if (source) {
+      state.syncSource = source;
+    }
+    if (mode) {
+      state.syncMode = mode;
+    }
   }
 
   els.syncBanner.classList.toggle("hidden", !active);
   if (active) {
     const sourceLabel =
       state.syncSource === "library"
-        ? "蔵書同期"
+        ? state.syncMode === "incremental"
+          ? "蔵書同期（差分）"
+          : state.syncMode === "full"
+            ? "蔵書同期（全件）"
+            : "蔵書同期"
         : state.syncSource === "resolve"
           ? "日本語補完"
           : "ハイライト同期";
@@ -1511,9 +1878,11 @@ async function ensureKindleTab(source) {
 
   const existing = await chrome.tabs.query({ url: queryPattern });
   let tab = existing[0];
+  let createdBySync = false;
 
   if (!tab) {
     tab = await chrome.tabs.create({ url: targetUrl, active: false });
+    createdBySync = true;
     tab = await waitForTabComplete(tab.id);
   } else if (tab.status !== "complete") {
     tab = await waitForTabComplete(tab.id);
@@ -1525,7 +1894,22 @@ async function ensureKindleTab(source) {
     throw new Error("Kindle にログインしてから再度同期してください");
   }
 
-  return tab;
+  return { tab, createdBySync };
+}
+
+async function openKindleSignInTab(source) {
+  const targetUrl = source === "library" ? KINDLE_LIBRARY_URL : KINDLE_NOTEBOOK_URL;
+  const queryPattern =
+    source === "library"
+      ? ["https://read.amazon.co.jp/kindle-library*", "https://read.amazon.co.jp/"]
+      : ["https://read.amazon.co.jp/notebook*"];
+
+  const existing = await chrome.tabs.query({ url: queryPattern });
+  if (existing[0]) {
+    await chrome.tabs.update(existing[0].id, { active: true });
+    return;
+  }
+  await chrome.tabs.create({ url: targetUrl, active: true });
 }
 
 async function ensureCollectorReady(tabId, source) {
@@ -1683,17 +2067,77 @@ async function runJapaneseTitleResolution(targetBooks, { standalone = false } = 
   return result;
 }
 
-async function startSync(source) {
-  if (state.syncing) return;
+async function finalizeSyncResult({
+  source,
+  books = [],
+  highlightsByAsin = null,
+  stats = {},
+}) {
+  try {
+    const merged = await mergeSyncedBooks(books, source);
+    if (highlightsByAsin) {
+      await mergeSyncedHighlights(highlightsByAsin);
+    }
 
+    const resolutionTargets = (merged.addedAsins || [])
+      .map((asin) => merged.books[asin])
+      .filter(
+        (book) =>
+          book &&
+          !merged.userMeta[book.asin]?.customTitle &&
+          needsJapaneseTitleResolution(book)
+      );
+
+    let resolveResult = null;
+    if (resolutionTargets.length > 0 && state.syncing) {
+      resolveResult = await runJapaneseTitleResolution(resolutionTargets, { standalone: false });
+    }
+
+    await refreshStateAndRender();
+
+    if (resolveResult?.aborted) {
+      return;
+    }
+
+    let summary;
+    if (source === "notebook") {
+      summary = `ハイライト同期完了（全 ${stats.totalBooks ?? 0} 冊 / 取得 ${stats.fetchedBooks ?? 0} / スキップ ${stats.skippedBooks ?? 0}）`;
+    } else if (stats.mode === "incremental") {
+      summary =
+        stats.newBooks > 0
+          ? `蔵書同期（差分）完了（新着 ${stats.newBooks} 冊を追加 / ${stats.checkedBooks ?? stats.newBooks} 冊を確認）`
+          : `蔵書同期（差分）完了（新着なし / ${stats.checkedBooks ?? 0} 冊を確認）`;
+    } else {
+      summary = `蔵書同期（全件）完了（${stats.totalBooks ?? 0} 冊${stats.method === "api" ? "・高速取得" : ""}）`;
+    }
+    if (resolveResult?.resolvedCount > 0) {
+      summary += ` / 日本語補完 ${resolveResult.resolvedCount} 冊`;
+    }
+    if (resolveResult?.blocked) {
+      summary += "（一部のタイトル補完はアクセス制限によりスキップ）";
+    }
+    showToast(summary);
+  } catch (err) {
+    showToast(`保存エラー: ${err?.message || err}`, true);
+  } finally {
+    closeManagedSyncTab();
+    setSyncUiState(false);
+  }
+}
+
+async function startTabFallbackSync(source, { forceFullSync = false } = {}) {
+  const useIncremental = source === "library" && !forceFullSync && canIncrementalLibrarySync();
+  const libraryMode = source === "library" ? (useIncremental ? "incremental" : "full") : null;
   setSyncUiState(true, {
     source,
-    message: "Kindle タブを準備中...",
+    mode: libraryMode,
+    message: "タブ経由で同期を継続中...",
   });
 
   try {
-    const tab = await ensureKindleTab(source);
+    const { tab, createdBySync } = await ensureKindleTab(source);
     state.syncTabId = tab.id;
+    state.syncTabCreatedBySync = createdBySync;
     await ensureCollectorReady(tab.id, source);
 
     if (source === "notebook") {
@@ -1706,11 +2150,104 @@ async function startSync(source) {
         options: { existingDates, forceFullSync: false },
       });
     } else {
-      await chrome.tabs.sendMessage(tab.id, { type: "SYNC_LIBRARY" });
+      const existingAsins = useIncremental ? getKnownLibraryAsins() : [];
+      await chrome.tabs.sendMessage(tab.id, {
+        type: "SYNC_LIBRARY",
+        options: { existingAsins, forceFullSync: !useIncremental },
+      });
     }
   } catch (err) {
+    closeManagedSyncTab();
     setSyncUiState(false);
     showToast(err?.message || "同期を開始できませんでした", true);
+  }
+}
+
+async function startSync(source, { forceFullSync = false } = {}) {
+  if (state.syncing) return;
+
+  const useIncremental = source === "library" && !forceFullSync && canIncrementalLibrarySync();
+  const libraryMode = source === "library" ? (useIncremental ? "incremental" : "full") : null;
+  const controller = new AbortController();
+  state.syncAbortController = controller;
+  setSyncUiState(true, {
+    source,
+    mode: libraryMode,
+    message:
+      source === "library"
+        ? useIncremental
+          ? "新着蔵書をバックグラウンドで確認中..."
+          : "全蔵書をバックグラウンド同期中..."
+        : "ハイライトをバックグラウンド同期中...",
+  });
+
+  try {
+    let result;
+    if (source === "notebook") {
+      const existingDates = {};
+      for (const [asin, book] of Object.entries(state.books)) {
+        if (book.lastAnnotatedDate) existingDates[asin] = book.lastAnnotatedDate;
+      }
+      result = await syncNotebookDirectly({
+        existingDates,
+        forceFullSync: false,
+        signal: controller.signal,
+        onProgress: (prog) => {
+          if (!state.syncing) return;
+          const progressText =
+            typeof prog.total === "number"
+              ? `${prog.current} / ${prog.total} 冊目: ${prog.title || ""}${prog.skipped ? "（変更なし・スキップ）" : ""}`
+              : prog.title || "同期中...";
+          setSyncUiState(true, {
+            source: "notebook",
+            message: progressText,
+            current: prog.current || 0,
+            total: prog.total ?? null,
+          });
+        },
+      });
+    } else {
+      const existingAsins = useIncremental ? getKnownLibraryAsins() : [];
+      result = await syncLibraryDirectly({
+        existingAsins,
+        forceFullSync: !useIncremental,
+        signal: controller.signal,
+        onProgress: (prog) => {
+          if (!state.syncing) return;
+          setSyncUiState(true, {
+            source: "library",
+            mode: libraryMode,
+            message: prog.title || "蔵書を取得中...",
+            current: prog.current || 0,
+            total: prog.total ?? null,
+          });
+        },
+      });
+    }
+
+    if (state.syncAbortController === controller) {
+      state.syncAbortController = null;
+    }
+    await finalizeSyncResult({ source, ...result });
+  } catch (err) {
+    if (state.syncAbortController === controller) {
+      state.syncAbortController = null;
+    }
+
+    if (err?.message === "SYNC_CANCELLED" || controller.signal.aborted) {
+      setSyncUiState(false);
+      return;
+    }
+
+    if (err?.message === "AUTH_REQUIRED") {
+      setSyncUiState(false);
+      await openKindleSignInTab(source);
+      showToast("Kindle にログインしてから再度同期してください", true);
+      return;
+    }
+
+    console.warn("[ShelfLayer] 直接同期からタブフォールバックへ切り替えます:", err);
+    await startTabFallbackSync(source, { forceFullSync });
   }
 }
 
@@ -1732,60 +2269,28 @@ chrome.runtime.onMessage.addListener((msg) => {
   }
 
   if (msg.type === "SYNC_COMPLETE" && state.syncing) {
-    (async () => {
-      try {
-        const merged = await mergeSyncedBooks(msg.books || [], msg.source);
-        if (msg.highlightsByAsin) {
-          await mergeSyncedHighlights(msg.highlightsByAsin);
-        }
-
-        const syncedAsins = new Set(
-          (msg.books || []).map((b) => (typeof b?.asin === "string" ? b.asin.trim() : "")).filter(Boolean)
-        );
-        const resolutionTargets = Array.from(syncedAsins)
-          .map((asin) => merged.books[asin])
-          .filter(
-            (book) =>
-              book &&
-              !merged.userMeta[book.asin]?.customTitle &&
-              needsJapaneseTitleResolution(book)
-          );
-
-        let resolveResult = null;
-        if (resolutionTargets.length > 0 && state.syncing) {
-          resolveResult = await runJapaneseTitleResolution(resolutionTargets, { standalone: false });
-        }
-
-        await refreshStateAndRender();
-
-        const stats = msg.stats || {};
-        let summary =
-          msg.source === "notebook"
-            ? `ハイライト同期完了（全 ${stats.totalBooks ?? 0} 冊 / 取得 ${stats.fetchedBooks ?? 0} / スキップ ${stats.skippedBooks ?? 0}）`
-            : `蔵書同期完了（${stats.totalBooks ?? 0} 冊${stats.method === "api" ? "・高速取得" : ""}）`;
-        if (resolveResult?.resolvedCount > 0) {
-          summary += ` / 日本語補完 ${resolveResult.resolvedCount} 冊`;
-        }
-        if (resolveResult?.blocked) {
-          summary += "（一部のタイトル補完はアクセス制限によりスキップ）";
-        }
-        showToast(summary);
-      } catch (err) {
-        showToast(`保存エラー: ${err?.message || err}`, true);
-      } finally {
-        setSyncUiState(false);
-      }
-    })();
+    finalizeSyncResult({
+      source: msg.source,
+      books: msg.books || [],
+      highlightsByAsin: msg.highlightsByAsin || null,
+      stats: msg.stats || {},
+    });
     return;
   }
 
   if (msg.type === "SYNC_ERROR" && state.syncing) {
     const tabId = state.syncTabId;
-    setSyncUiState(false);
-    showToast(msg.message || "同期中にエラーが発生しました", msg.code !== "CANCELLED");
-    if (msg.code === "AUTH_REQUIRED" && typeof tabId === "number") {
-      chrome.tabs.update(tabId, { active: true }).catch(() => {});
+    if (msg.code === "AUTH_REQUIRED") {
+      state.syncTabCreatedBySync = false;
+      setSyncUiState(false);
+      if (typeof tabId === "number") {
+        chrome.tabs.update(tabId, { active: true }).catch(() => {});
+      }
+    } else {
+      closeManagedSyncTab();
+      setSyncUiState(false);
     }
+    showToast(msg.message || "同期中にエラーが発生しました", msg.code !== "CANCELLED");
   }
 });
 
@@ -1798,15 +2303,10 @@ chrome.tabs.onRemoved.addListener((tabId) => {
 
 /* ---------------- UI イベント登録 ---------------- */
 
-async function handleSeedDemo() {
-  await seedDemoData();
-  await refreshStateAndRender();
-  showToast("デモデータを読み込みました");
-}
-
 function bindEvents() {
   els.syncNotebookBtn.addEventListener("click", () => startSync("notebook"));
-  els.syncLibraryBtn.addEventListener("click", () => startSync("library"));
+  els.syncLibraryBtn.addEventListener("click", () => startSync("library", { forceFullSync: false }));
+  els.syncLibraryFullBtn.addEventListener("click", () => startSync("library", { forceFullSync: true }));
   els.resolveTitlesBtn.addEventListener("click", () => {
     if (state.syncing) return;
     const targets = getAllBooksArray().filter(
@@ -1820,6 +2320,7 @@ function bindEvents() {
     if (typeof state.syncTabId === "number") {
       chrome.tabs.sendMessage(state.syncTabId, { type: "CANCEL_SYNC" }).catch(() => {});
     }
+    closeManagedSyncTab();
     setSyncUiState(false);
     showToast("同期をキャンセルしました");
   });
@@ -1844,6 +2345,34 @@ function bindEvents() {
     state.selectedTags.clear();
     state.untaggedOnly = false;
     renderAll();
+  });
+
+  els.readingStatusList.addEventListener("click", (e) => {
+    const btn = e.target.closest(".status-filter-btn[data-status]");
+    if (!btn) return;
+    const nextStatus = btn.dataset.status || "all";
+    if (nextStatus !== "all" && state.readingStatusFilter === nextStatus) {
+      state.readingStatusFilter = "all";
+    } else {
+      state.readingStatusFilter = nextStatus;
+    }
+    renderReadingStatusFilter();
+    renderShelfView();
+  });
+
+  els.clearRatingFilterBtn.addEventListener("click", () => {
+    state.ratingFilter = "all";
+    renderRatingFilter();
+    renderShelfView();
+  });
+
+  els.ratingFilterList.addEventListener("click", (e) => {
+    const btn = e.target.closest(".rating-filter-btn[data-rating]");
+    if (!btn) return;
+    const nextRating = btn.dataset.rating || "all";
+    state.ratingFilter = state.ratingFilter === nextRating ? "all" : nextRating;
+    renderRatingFilter();
+    renderShelfView();
   });
 
   els.onlySeriesCheck.addEventListener("change", () => {
@@ -1921,6 +2450,15 @@ function bindEvents() {
     showToast(`タグ「${clean}」を追加しました`);
   });
 
+  els.bulkMarkFinishedBtn.addEventListener("click", async () => {
+    const asins = Array.from(state.selectedAsins);
+    if (asins.length === 0) return;
+    await bulkSetReadingStatus(asins, "finished");
+    state.selectedAsins.clear();
+    await refreshStateAndRender();
+    showToast(`${asins.length} 冊を「読了」にしました`);
+  });
+
   els.bulkClearBtn.addEventListener("click", () => {
     state.selectedAsins.clear();
     renderShelfView();
@@ -1982,8 +2520,6 @@ function bindEvents() {
     }
   });
 
-  els.seedDemoBtn.addEventListener("click", handleSeedDemo);
-
   els.clearAllBtn.addEventListener("click", async () => {
     if (!confirm("保存されている書籍・ハイライト・タグをすべて削除しますか？")) return;
     await clearAllData();
@@ -1992,6 +2528,8 @@ function bindEvents() {
     state.noSeriesOnly = false;
     state.selectedTags.clear();
     state.untaggedOnly = false;
+    state.readingStatusFilter = "all";
+    state.ratingFilter = "all";
     await refreshStateAndRender();
     showToast("すべてのデータを削除しました");
   });

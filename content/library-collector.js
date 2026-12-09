@@ -8,6 +8,7 @@
   const QUERY_SIZE = 50;
   const MAX_API_PAGES = 500;
   const API_PAGE_DELAY_MS = 120;
+  const INCREMENTAL_STAGNANT_PAGES = 2;
   const RETRYABLE_HTTP_STATUSES = new Set([429, 500, 502, 503, 504]);
 
   function sleep(ms) {
@@ -150,10 +151,21 @@
     return res;
   }
 
-  async function fetchLibraryViaApi() {
+  async function fetchLibraryViaApi({
+    existingAsins = [],
+    forceFullSync = false,
+    maxConsecutiveKnownPages = INCREMENTAL_STAGNANT_PAGES,
+  } = {}) {
+    const knownAsinSet = new Set(
+      Array.from(existingAsins || [], (a) => (typeof a === "string" ? a.trim() : "")).filter(Boolean)
+    );
+    const isIncremental = !forceFullSync && knownAsinSet.size > 0;
     const bookMap = new Map();
+    const newBookMap = new Map();
     const seenTokens = new Set();
     let paginationToken = "";
+    let consecutiveKnownPages = 0;
+    let stoppedEarly = false;
 
     for (let page = 0; page < MAX_API_PAGES; page += 1) {
       if (cancelRequested) {
@@ -204,22 +216,52 @@
         break;
       }
 
+      let pageValidCount = 0;
+      let pageNewCount = 0;
       for (const item of data.itemsList) {
         const book = extractBookFromApiItem(item);
         if (book) {
+          pageValidCount += 1;
+          const alreadyInRun = bookMap.has(book.asin);
           mergeBookIntoMap(bookMap, book);
+          if (!knownAsinSet.has(book.asin)) {
+            mergeBookIntoMap(newBookMap, book);
+            if (!alreadyInRun) {
+              pageNewCount += 1;
+            }
+          }
+        }
+      }
+
+      if (isIncremental) {
+        if (pageValidCount > 0 && pageNewCount === 0) {
+          consecutiveKnownPages += 1;
+        } else if (pageNewCount > 0) {
+          consecutiveKnownPages = 0;
         }
       }
 
       const totalCount = typeof data.totalCount === "number" ? data.totalCount : null;
-      sendProgress({
-        current: bookMap.size,
-        total: totalCount,
-        title: `蔵書を高速取得中 (${bookMap.size} 冊検出)`,
-      });
+      if (isIncremental) {
+        sendProgress({
+          current: bookMap.size,
+          total: null,
+          title: `新着蔵書を確認中 (${bookMap.size} 冊確認 / 新着 ${newBookMap.size} 冊)`,
+        });
+      } else {
+        sendProgress({
+          current: bookMap.size,
+          total: totalCount,
+          title: `蔵書を高速取得中 (${bookMap.size} 冊検出)`,
+        });
+      }
 
       const nextToken = typeof data.paginationToken === "string" ? data.paginationToken.trim() : "";
       if (!nextToken || seenTokens.has(nextToken)) {
+        break;
+      }
+      if (isIncremental && consecutiveKnownPages >= maxConsecutiveKnownPages) {
+        stoppedEarly = true;
         break;
       }
       seenTokens.add(nextToken);
@@ -228,7 +270,14 @@
       await sleep(API_PAGE_DELAY_MS);
     }
 
-    return Array.from(bookMap.values());
+    const resultBooks = isIncremental ? Array.from(newBookMap.values()) : Array.from(bookMap.values());
+    return {
+      books: resultBooks,
+      checkedBooks: bookMap.size,
+      newBooks: newBookMap.size,
+      mode: isIncremental ? "incremental" : "full",
+      stoppedEarly,
+    };
   }
 
   function collectVisibleCards(bookMap) {
@@ -353,7 +402,7 @@
     return Array.from(bookMap.values());
   }
 
-  async function runLibrarySync() {
+  async function runLibrarySync(options = {}) {
     cancelRequested = false;
 
     try {
@@ -367,28 +416,41 @@
         return;
       }
 
-      let books = [];
-      let method = "api";
+      let apiResult = null;
 
       try {
-        books = await fetchLibraryViaApi();
+        apiResult = await fetchLibraryViaApi(options);
       } catch (err) {
         if (err?.message === "AUTH_REQUIRED" || err?.message === "SYNC_CANCELLED") {
           throw err;
         }
         console.warn("[ShelfLayer] API 取得に失敗したため DOM スクロール方式へ切り替えます:", err);
-        books = [];
+        apiResult = null;
       }
 
-      if (books.length === 0) {
-        method = "dom";
-        sendProgress({
-          current: 0,
-          total: null,
-          title: "DOM スクロール方式で蔵書をスキャン中...",
+      if (apiResult && apiResult.checkedBooks > 0) {
+        chrome.runtime.sendMessage({
+          type: "SYNC_COMPLETE",
+          source: "library",
+          books: apiResult.books,
+          stats: {
+            totalBooks: apiResult.books.length,
+            checkedBooks: apiResult.checkedBooks,
+            newBooks: apiResult.newBooks,
+            method: "api",
+            mode: apiResult.mode,
+            stoppedEarly: apiResult.stoppedEarly,
+          },
         });
-        books = await collectLibraryViaDomScroll();
+        return;
       }
+
+      sendProgress({
+        current: 0,
+        total: null,
+        title: "DOM スクロール方式で蔵書をスキャン中...",
+      });
+      const books = await collectLibraryViaDomScroll();
 
       if (books.length === 0) {
         chrome.runtime.sendMessage({
@@ -407,7 +469,11 @@
         books,
         stats: {
           totalBooks: books.length,
-          method,
+          checkedBooks: books.length,
+          newBooks: books.length,
+          method: "dom",
+          mode: "full",
+          stoppedEarly: false,
         },
       });
     } catch (err) {
@@ -449,7 +515,7 @@
 
     if (msg.type === "SYNC_LIBRARY") {
       sendResponse({ started: true });
-      runLibrarySync();
+      runLibrarySync(msg.options || {});
       return false;
     }
 

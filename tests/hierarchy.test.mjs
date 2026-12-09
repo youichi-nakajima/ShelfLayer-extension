@@ -100,6 +100,61 @@ describe("buildSeriesFolderTree", () => {
     assert.equal(mangaFolder.children[0].path, "漫画/SF");
     assert.equal(mangaFolder.children[0].groups[0].name, "漫画/SF/銀河");
   });
+
+  it("aggregates latestSyncedAt and sorts folders by syncedAt, bookCount, highlightCount, and rating", () => {
+    const groups = [
+      {
+        key: "あ/古い",
+        name: "あ/古い",
+        books: [{ asin: "B1", syncedAt: 100 }, { asin: "B2", syncedAt: 150 }],
+        totalHighlights: 10,
+        avgRating: 3.5,
+      },
+      {
+        key: "か/中堅",
+        name: "か/中堅",
+        books: [{ asin: "B3", syncedAt: 200 }],
+        totalHighlights: 20,
+        avgRating: 5,
+      },
+      {
+        key: "さ/最新",
+        name: "さ/最新",
+        books: [{ asin: "B4", syncedAt: 500 }, { asin: "B5", syncedAt: 550 }, { asin: "B6", syncedAt: 600 }],
+        totalHighlights: 5,
+        avgRating: 4,
+      },
+    ];
+
+    const bySynced = buildSeriesFolderTree(groups, { sortBy: "syncedAt" });
+    assert.equal(bySynced.latestSyncedAt, 600);
+    assert.deepEqual(
+      bySynced.children.map((c) => c.name),
+      ["さ", "か", "あ"]
+    );
+    assert.equal(bySynced.children[0].latestSyncedAt, 600);
+    assert.equal(bySynced.children[1].latestSyncedAt, 200);
+    assert.equal(bySynced.children[2].latestSyncedAt, 150);
+
+    const byBookCount = buildSeriesFolderTree(groups, { sortBy: "bookCount" });
+    assert.deepEqual(
+      byBookCount.children.map((c) => c.name),
+      ["さ", "あ", "か"]
+    );
+
+    const byHighlightCount = buildSeriesFolderTree(groups, { sortBy: "highlightCount" });
+    assert.deepEqual(
+      byHighlightCount.children.map((c) => c.name),
+      ["か", "あ", "さ"]
+    );
+
+    const byRating = buildSeriesFolderTree(groups, { sortBy: "rating" });
+    assert.equal(byRating.maxRating, 5);
+    assert.deepEqual(
+      byRating.children.map((c) => c.name),
+      ["か", "さ", "あ"]
+    );
+  });
 });
 
 describe("buildAuthorTags", () => {

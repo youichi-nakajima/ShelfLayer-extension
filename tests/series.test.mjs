@@ -63,6 +63,99 @@ describe("parseSeriesInfo", () => {
     assert.equal(res.volume, null);
     assert.equal(res.volumeLabel, null);
   });
+
+  it("handles Kanji numerals, daiji, 其の一, Roman numerals, and seasons", () => {
+    assert.deepEqual(parseSeriesInfo("竜馬がゆく（一） (文春文庫)"), {
+      autoSeries: "竜馬がゆく",
+      volume: 1,
+      volumeLabel: "一",
+    });
+    assert.deepEqual(parseSeriesInfo("三国志 第三巻"), {
+      autoSeries: "三国志",
+      volume: 3,
+      volumeLabel: "第三巻",
+    });
+    assert.deepEqual(parseSeriesInfo("作品名 十二巻"), {
+      autoSeries: "作品名",
+      volume: 12,
+      volumeLabel: "十二巻",
+    });
+    assert.deepEqual(parseSeriesInfo("銀河英雄伝説 二"), {
+      autoSeries: "銀河英雄伝説",
+      volume: 2,
+      volumeLabel: "二",
+    });
+
+    assert.deepEqual(parseSeriesInfo("作品 壱"), { autoSeries: "作品", volume: 1, volumeLabel: "壱" });
+    assert.deepEqual(parseSeriesInfo("作品（弐）"), { autoSeries: "作品", volume: 2, volumeLabel: "弐" });
+    assert.deepEqual(parseSeriesInfo("作品 参"), { autoSeries: "作品", volume: 3, volumeLabel: "参" });
+
+    assert.deepEqual(parseSeriesInfo("鬼平犯科帳 其の一"), {
+      autoSeries: "鬼平犯科帳",
+      volume: 1,
+      volumeLabel: "其の一",
+    });
+    assert.deepEqual(parseSeriesInfo("作品（その二）"), {
+      autoSeries: "作品",
+      volume: 2,
+      volumeLabel: "その二",
+    });
+
+    assert.deepEqual(parseSeriesInfo("星の物語 Ⅰ"), {
+      autoSeries: "星の物語",
+      volume: 1,
+      volumeLabel: "I",
+    });
+    assert.deepEqual(parseSeriesInfo("星の物語（Ⅲ）"), {
+      autoSeries: "星の物語",
+      volume: 3,
+      volumeLabel: "III",
+    });
+    assert.deepEqual(parseSeriesInfo("作品 Vol.II"), {
+      autoSeries: "作品",
+      volume: 2,
+      volumeLabel: "Vol.II",
+    });
+    assert.deepEqual(parseSeriesInfo("作品 第Ⅳ巻"), {
+      autoSeries: "作品",
+      volume: 4,
+      volumeLabel: "第IV巻",
+    });
+
+    assert.deepEqual(parseSeriesInfo("歳時記 春"), {
+      autoSeries: "歳時記",
+      volume: 1,
+      volumeLabel: "春",
+    });
+    assert.deepEqual(parseSeriesInfo("歳時記（夏）"), {
+      autoSeries: "歳時記",
+      volume: 2,
+      volumeLabel: "夏",
+    });
+    assert.deepEqual(parseSeriesInfo("歳時記 秋の巻"), {
+      autoSeries: "歳時記",
+      volume: 3,
+      volumeLabel: "秋の巻",
+    });
+    assert.deepEqual(parseSeriesInfo("歳時記 冬編"), {
+      autoSeries: "歳時記",
+      volume: 4,
+      volumeLabel: "冬編",
+    });
+    assert.deepEqual(parseSeriesInfo("歳時記 春号"), {
+      autoSeries: "歳時記",
+      volume: 1,
+      volumeLabel: "春号",
+    });
+  });
+
+  it("avoids false positives on ordinary season words, Kanji compounds, and Kanji years", () => {
+    for (const title of ["青春の門", "真夏の方程式", "唯一の方法", "設計の記録 二〇二五"]) {
+      const res = parseSeriesInfo(title);
+      assert.equal(res.volume, null, `expected null volume for ${title}`);
+      assert.equal(res.volumeLabel, null, `expected null volumeLabel for ${title}`);
+    }
+  });
 });
 
 describe("groupBooksBySeries", () => {
@@ -142,6 +235,34 @@ describe("groupBooksBySeries", () => {
       ["B_PRE", "B2", "B1"]
     );
   });
+
+  it("groups and sorts Kanji, 其の一, Roman, season, and legacy pre-synced books", () => {
+    const legacyBooks = [
+      { asin: "L10", title: "竜馬がゆく（十）", autoSeries: "竜馬がゆく（十）", volume: null },
+      { asin: "L2", title: "竜馬がゆく（二）", autoSeries: "竜馬がゆく（二）", volume: null },
+      { asin: "L1", title: "竜馬がゆく（一）", autoSeries: "竜馬がゆく（一）", volume: null },
+    ];
+    const legacyGroups = groupBooksBySeries(legacyBooks, {}, {});
+    assert.equal(legacyGroups.length, 1);
+    assert.equal(legacyGroups[0].name, "竜馬がゆく");
+    assert.equal(legacyGroups[0].isSeries, true);
+    assert.deepEqual(
+      legacyGroups[0].books.map((b) => b.asin),
+      ["L1", "L2", "L10"]
+    );
+
+    const seasonBooks = [
+      { asin: "S4", title: "歳時記 冬", autoSeries: "歳時記", volume: 4, volumeLabel: "冬" },
+      { asin: "S2", title: "歳時記 夏", autoSeries: "歳時記", volume: 2, volumeLabel: "夏" },
+      { asin: "S1", title: "歳時記 春", autoSeries: "歳時記", volume: 1, volumeLabel: "春" },
+      { asin: "S3", title: "歳時記 秋", autoSeries: "歳時記", volume: 3, volumeLabel: "秋" },
+    ];
+    const seasonGroups = groupBooksBySeries(seasonBooks, {}, {});
+    assert.deepEqual(
+      seasonGroups[0].books.map((b) => b.asin),
+      ["S1", "S2", "S3", "S4"]
+    );
+  });
 });
 
 describe("parseManualVolumeInput & getEffectiveVolume", () => {
@@ -150,6 +271,13 @@ describe("parseManualVolumeInput & getEffectiveVolume", () => {
     assert.deepEqual(parseManualVolumeInput("第4巻"), { volume: 4, volumeLabel: "第4巻" });
     assert.deepEqual(parseManualVolumeInput("vol.7"), { volume: 7, volumeLabel: "Vol.7" });
     assert.deepEqual(parseManualVolumeInput("下巻"), { volume: 3, volumeLabel: "下巻" });
+    assert.deepEqual(parseManualVolumeInput("十二"), { volume: 12, volumeLabel: "十二" });
+    assert.deepEqual(parseManualVolumeInput("参"), { volume: 3, volumeLabel: "参" });
+    assert.deepEqual(parseManualVolumeInput("其の一"), { volume: 1, volumeLabel: "其の一" });
+    assert.deepEqual(parseManualVolumeInput("Ⅲ"), { volume: 3, volumeLabel: "III" });
+    assert.deepEqual(parseManualVolumeInput("iv"), { volume: 4, volumeLabel: "IV" });
+    assert.deepEqual(parseManualVolumeInput("春"), { volume: 1, volumeLabel: "春" });
+    assert.deepEqual(parseManualVolumeInput("冬の巻"), { volume: 4, volumeLabel: "冬の巻" });
     assert.deepEqual(parseManualVolumeInput("外伝"), { volume: null, volumeLabel: "外伝" });
     assert.deepEqual(parseManualVolumeInput(""), { volume: null, volumeLabel: null });
 

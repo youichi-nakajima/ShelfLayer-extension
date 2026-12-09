@@ -1,6 +1,11 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { createStorage } from "../lib/storage.js";
+import {
+  getNextReadingStatus,
+  normalizeRating,
+  normalizeReadingStatus,
+} from "../lib/reading-progress.js";
 
 function createMockStorageArea() {
   const store = new Map();
@@ -364,5 +369,95 @@ describe("storage", () => {
     await storage.bulkRenameSeriesPrefix("技術書", "");
     state = await storage.loadAllState();
     assert.equal(state.userMeta.B601.customSeries, "");
+  });
+
+  it("persists manual readingStatus and 5-star rating across re-syncs, bulk ops, and backups", async () => {
+    assert.equal(normalizeReadingStatus("UNREAD"), "unread");
+    assert.equal(normalizeReadingStatus("paused"), "paused");
+    assert.equal(normalizeReadingStatus("invalid"), null);
+    assert.equal(getNextReadingStatus(null), "unread");
+    assert.equal(getNextReadingStatus("unread"), "reading");
+    assert.equal(getNextReadingStatus("reading"), "finished");
+    assert.equal(getNextReadingStatus("finished"), "paused");
+    assert.equal(getNextReadingStatus("paused"), null);
+
+    assert.equal(normalizeRating(5), 5);
+    assert.equal(normalizeRating("3"), 3);
+    assert.equal(normalizeRating(0), null);
+    assert.equal(normalizeRating(6), null);
+    assert.equal(normalizeRating(3.5), null);
+    assert.equal(normalizeRating(null), null);
+
+    const storage = createStorage(createMockStorageArea());
+    await storage.mergeSyncedBooks(
+      [
+        { asin: "B700", title: "テスト本A" },
+        { asin: "B701", title: "テスト本B" },
+      ],
+      "library"
+    );
+
+    await storage.updateBookMeta("B700", { readingStatus: "reading", rating: 5 });
+    let state = await storage.loadAllState();
+    assert.equal(state.userMeta.B700.readingStatus, "reading");
+    assert.equal(state.userMeta.B700.rating, 5);
+
+    // 再同期しても userMeta の読書状態・★評価が失われないこと
+    await storage.mergeSyncedBooks([{ asin: "B700", title: "テスト本A (改)" }], "library");
+    state = await storage.loadAllState();
+    assert.equal(state.userMeta.B700.readingStatus, "reading");
+    assert.equal(state.userMeta.B700.rating, 5);
+
+    // bulkSetReadingStatus で一括読了＆解除できること
+    await storage.bulkSetReadingStatus(["B700", "B701"], "finished");
+    state = await storage.loadAllState();
+    assert.equal(state.userMeta.B700.readingStatus, "finished");
+    assert.equal(state.userMeta.B701.readingStatus, "finished");
+
+    // B701 は他に編集がないため解除すると空の userMeta エントリが削除されること
+    await storage.bulkSetReadingStatus(["B701"], null);
+    state = await storage.loadAllState();
+    assert.equal(state.userMeta.B701, undefined);
+
+    // exportBackup / importBackup (restore_all / merge_meta) で readingStatus と rating が復元されること
+    const backup = await storage.exportBackup({ includeLibraryData: true });
+    await storage.clearAllData();
+    await storage.importBackup(backup, { mode: "restore_all" });
+    state = await storage.loadAllState();
+    assert.equal(state.userMeta.B700.readingStatus, "finished");
+    assert.equal(state.userMeta.B700.rating, 5);
+
+    await storage.importBackup(
+      { userMeta: { B701: { readingStatus: "unread", rating: 4 } } },
+      { mode: "merge_meta" }
+    );
+    state = await storage.loadAllState();
+    assert.equal(state.userMeta.B701.readingStatus, "unread");
+    assert.equal(state.userMeta.B701.rating, 4);
+  });
+
+  it("returns only newly added ASINs in mergeSyncedBooks.addedAsins", async () => {
+    const storage = createStorage(createMockStorageArea());
+    const first = await storage.mergeSyncedBooks(
+      [
+        { asin: "B800", title: "テスト本1" },
+        { asin: "B800", title: "テスト本1 重複" },
+        { asin: "B801", title: "テスト本2" },
+      ],
+      "library"
+    );
+    assert.deepEqual(first.addedAsins, ["B800", "B801"]);
+
+    const second = await storage.mergeSyncedBooks(
+      [
+        { asin: "B800", title: "テスト本1 更新" },
+        { asin: "B802", title: "テスト本3" },
+      ],
+      "library"
+    );
+    assert.deepEqual(second.addedAsins, ["B802"]);
+
+    const third = await storage.mergeSyncedBooks([{ asin: "B801", title: "テスト本2 更新" }], "notebook");
+    assert.deepEqual(third.addedAsins, []);
   });
 });
