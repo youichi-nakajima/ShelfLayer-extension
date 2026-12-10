@@ -555,4 +555,47 @@ describe("storage", () => {
     assert.equal(state.books.B910000004.title, "Clean English Book");
     assert.equal(state.books.B910000004.romanizedTitle, undefined);
   });
+
+  it("persists trimmed multi-line reading memos across re-syncs and backups, and cleans empty entries", async () => {
+    const storage = createStorage(createMockStorageArea());
+
+    await storage.mergeSyncedBooks(
+      [
+        { asin: "B920000001", title: "メモテスト本A" },
+        { asin: "B920000002", title: "メモテスト本B" },
+      ],
+      "library"
+    );
+
+    await storage.updateBookMeta("B920000001", {
+      memo: "  1行目の感想\n2行目の要点  \n",
+    });
+
+    let state = await storage.loadAllState();
+    assert.equal(state.userMeta.B920000001.memo, "1行目の感想\n2行目の要点");
+
+    // 再同期してもメモが保持されること
+    await storage.mergeSyncedBooks([{ asin: "B920000001", title: "メモテスト本A (改)" }], "library");
+    state = await storage.loadAllState();
+    assert.equal(state.userMeta.B920000001.memo, "1行目の感想\n2行目の要点");
+
+    // バックアップ復元 (restore_all / merge_meta) でメモが往復すること
+    const backup = await storage.exportBackup({ includeLibraryData: true });
+    await storage.clearAllData();
+    await storage.importBackup(backup, { mode: "restore_all" });
+    state = await storage.loadAllState();
+    assert.equal(state.userMeta.B920000001.memo, "1行目の感想\n2行目の要点");
+
+    await storage.importBackup(
+      { userMeta: { B920000002: { memo: "  マージで復元されたメモ  " } } },
+      { mode: "merge_meta" }
+    );
+    state = await storage.loadAllState();
+    assert.equal(state.userMeta.B920000002.memo, "マージで復元されたメモ");
+
+    // 空白のみのメモに更新するとトリムされて空の userMeta エントリが削除されること
+    await storage.updateBookMeta("B920000001", { memo: "   \n  \t " });
+    state = await storage.loadAllState();
+    assert.equal(state.userMeta.B920000001, undefined);
+  });
 });

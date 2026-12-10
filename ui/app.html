@@ -162,7 +162,7 @@
               type="search"
               id="shelfSearchInput"
               class="input"
-              placeholder="タイトル・著者・シリーズ名で検索..."
+              placeholder="タイトル・著者・シリーズ名・メモで検索..."
             />
           </div>
           <div class="toolbar-controls">
@@ -231,6 +231,82 @@
       </section>
     </main>
   </div>
+
+  <!-- 書籍詳細ドロワー -->
+  <dialog id="bookDetailDialog" class="book-detail-dialog" aria-labelledby="bookDetailDialogTitle">
+    <div class="book-detail-shell">
+      <header class="book-detail-header">
+        <h3 class="modal-title" id="bookDetailDialogTitle">書籍詳細</h3>
+        <div class="book-detail-header-actions">
+          <button type="button" class="btn btn-small btn-ghost book-detail-close-btn" id="bookDetailCloseBtn" aria-label="閉じる">
+            ×
+          </button>
+        </div>
+      </header>
+
+      <div class="book-detail-body">
+        <section class="book-detail-hero">
+          <div class="book-detail-cover-wrap" id="bookDetailCoverWrap"></div>
+          <div class="book-detail-info">
+            <h4 class="book-detail-title" id="bookDetailTitle"></h4>
+            <p class="book-detail-synced-title hidden" id="bookDetailSyncedTitle"></p>
+            <p class="book-detail-authors" id="bookDetailAuthors"></p>
+            <div class="book-detail-series-row">
+              <span class="book-detail-series-text" id="bookDetailSeriesText"></span>
+              <span class="volume-badge hidden" id="bookDetailVolumeBadge"></span>
+              <button type="button" class="btn btn-small btn-ghost" id="bookDetailEditMetaBtn">
+                タイトル・シリーズ編集
+              </button>
+            </div>
+          </div>
+        </section>
+
+        <section class="book-detail-section">
+          <h4 class="book-detail-section-title">読書状態・評価</h4>
+          <div class="book-status-rating-row" id="bookDetailStatusRatingRow"></div>
+        </section>
+
+        <section class="book-detail-section">
+          <h4 class="book-detail-section-title">タグ</h4>
+          <div class="book-tags" id="bookDetailTagsRow"></div>
+        </section>
+
+        <section class="book-detail-section">
+          <div class="book-detail-section-header">
+            <h4 class="book-detail-section-title">読書メモ</h4>
+            <span class="book-detail-memo-status" id="bookDetailMemoStatus">未記入</span>
+          </div>
+          <textarea
+            id="bookDetailMemoInput"
+            class="input book-detail-memo-input"
+            rows="4"
+            placeholder="感想・要点・メモを入力...（Ctrl+Enter で保存）"
+          ></textarea>
+          <div class="book-detail-memo-actions">
+            <button type="button" class="btn btn-small btn-primary" id="bookDetailMemoSaveBtn" disabled>
+              メモを保存
+            </button>
+          </div>
+        </section>
+
+        <section class="book-detail-section">
+          <div class="book-detail-section-header">
+            <h4 class="book-detail-section-title" id="bookDetailHighlightsTitle">ハイライト (0)</h4>
+            <button type="button" class="btn btn-small btn-ghost" id="bookDetailViewHighlightsBtn">
+              ハイライト一覧で開く
+            </button>
+          </div>
+          <div class="book-detail-highlights-list" id="bookDetailHighlightsList"></div>
+        </section>
+      </div>
+
+      <footer class="book-detail-footer">
+        <button type="button" class="btn btn-primary book-detail-open-web-btn" id="bookDetailOpenWebBtn">
+          Kindle Web で開く
+        </button>
+      </footer>
+    </div>
+  </dialog>
 
   <!-- 汎用入力ダイアログ -->
   <dialog id="inputDialog" class="modal-dialog">
