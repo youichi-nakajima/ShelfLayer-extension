@@ -598,4 +598,129 @@ describe("storage", () => {
     state = await storage.loadAllState();
     assert.equal(state.userMeta.B920000001, undefined);
   });
+
+  it("preserves existing syncedAt on re-sync while setting syncedAt for new books", async () => {
+    const area = createMockStorageArea();
+    await area.set({
+      sl_books: {
+        B930000001: {
+          asin: "B930000001",
+          title: "既存本",
+          authors: ["著者A"],
+          coverUrl: "",
+          syncedAt: 1000000,
+        },
+      },
+    });
+    const storage = createStorage(area);
+
+    await storage.mergeSyncedBooks(
+      [
+        { asin: "B930000001", title: "既存本" },
+        { asin: "B930000002", title: "新着本" },
+      ],
+      "notebook"
+    );
+    await storage.mergeSyncedBooks([{ asin: "B930000001", title: "既存本 (改)" }], null);
+
+    const state = await storage.loadAllState();
+    assert.equal(state.books.B930000001.syncedAt, 1000000);
+    assert.ok(state.books.B930000002.syncedAt > 1000000);
+  });
+
+  it("serializes concurrent writes and recovers cleanly after a rejected write", async () => {
+    const base = createMockStorageArea();
+    const delayedArea = {
+      async get(keys) {
+        await new Promise((r) => setTimeout(r, 2));
+        return base.get(keys);
+      },
+      async set(obj) {
+        await new Promise((r) => setTimeout(r, 2));
+        return base.set(obj);
+      },
+      async remove(keys) {
+        return base.remove(keys);
+      },
+    };
+    const storage = createStorage(delayedArea);
+    await storage.mergeSyncedBooks([{ asin: "B940000001", title: "並行テスト本" }], "library");
+
+    await Promise.all([
+      storage.updateBookMeta("B940000001", { memo: "並行メモ" }),
+      storage.updateBookMeta("B940000001", { rating: 5 }),
+      storage.bulkAddTag(["B940000001"], "テスト/並行"),
+    ]);
+
+    await assert.rejects(() => storage.importBackup({ books: [] }, { mode: "restore_all" }));
+    await storage.updateBookMeta("B940000001", { readingStatus: "reading" });
+
+    const state = await storage.loadAllState();
+    assert.equal(state.userMeta.B940000001.memo, "並行メモ");
+    assert.equal(state.userMeta.B940000001.rating, 5);
+    assert.equal(state.userMeta.B940000001.readingStatus, "reading");
+    assert.deepEqual(state.userMeta.B940000001.tags, ["テスト/並行"]);
+  });
+
+  it("validates backup structures and sanitizes coverUrl schemes", async () => {
+    const storage = createStorage(createMockStorageArea());
+
+    await storage.mergeSyncedBooks(
+      [
+        {
+          asin: "B950000001",
+          title: "URLテスト本",
+          coverUrl: "javascript:alert(1)",
+        },
+        {
+          asin: "B950000002",
+          title: "正常URL本",
+          coverUrl: "https://example.com/ok.jpg",
+        },
+      ],
+      "library"
+    );
+
+    let state = await storage.loadAllState();
+    assert.equal(state.books.B950000001.coverUrl, "");
+    assert.equal(state.books.B950000002.coverUrl, "https://example.com/ok.jpg");
+
+    await assert.rejects(() => storage.importBackup({ books: [] }, { mode: "restore_all" }));
+    await assert.rejects(() => storage.importBackup({ highlights: "bad" }, { mode: "restore_all" }));
+    await assert.rejects(() => storage.importBackup({ userMeta: [] }, { mode: "restore_all" }));
+    await assert.rejects(() => storage.importBackup({ syncLog: [] }, { mode: "restore_all" }));
+
+    await storage.importBackup(
+      {
+        books: {
+          BAD_ROW: "not-an-object",
+          B950000003: {
+            asin: "B950000003",
+            title: "復元テスト (2)",
+            coverUrl: "javascript:alert(2)",
+            sources: { library: true, bogus: "yes" },
+          },
+        },
+        highlights: {
+          BAD_HL: "not-an-array",
+          B950000003: [{ text: "引用", color: "blue" }],
+        },
+        userMeta: {
+          B950000003: { tags: ["復元タグ"] },
+        },
+        syncLog: { lastLibrarySyncAt: 12345, lastNotebookSyncAt: "bad" },
+      },
+      { mode: "restore_all" }
+    );
+
+    state = await storage.loadAllState();
+    assert.equal(state.books.BAD_ROW, undefined);
+    assert.equal(state.books.B950000003.coverUrl, "");
+    assert.equal(state.books.B950000003.autoSeries, "復元テスト");
+    assert.equal(state.books.B950000003.volume, 2);
+    assert.deepEqual(state.books.B950000003.sources, { library: true });
+    assert.equal(state.highlights.BAD_HL, undefined);
+    assert.equal(state.highlights.B950000003.length, 1);
+    assert.deepEqual(state.syncLog, { lastLibrarySyncAt: 12345, lastNotebookSyncAt: null });
+  });
 });

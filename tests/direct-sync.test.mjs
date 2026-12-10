@@ -517,4 +517,25 @@ describe("syncNotebookDirectly", () => {
       { message: "DIRECT_FALLBACK" }
     );
   });
+
+  it("extracts non-B0 ASINs such as B1... from notebook book nodes", async () => {
+    const res = await syncNotebookDirectly({
+      fetchImpl: async (url) => {
+        if (url === "https://read.amazon.co.jp/notebook") {
+          return createHtmlResponse("INDEX", { url });
+        }
+        return createHtmlResponse("H", { url });
+      },
+      parseHtmlImpl: (key) =>
+        key === "INDEX"
+          ? createMockNotebookDoc({
+              books: [{ asin: "B1ABCD2345", title: "非B0のASIN本", author: "著者Z", date: "2026-12-01" }],
+            })
+          : createMockNotebookDoc({ annotations: [] }),
+      sleepImpl: async () => {},
+    });
+
+    assert.equal(res.books.length, 1);
+    assert.equal(res.books[0].asin, "B1ABCD2345");
+  });
 });

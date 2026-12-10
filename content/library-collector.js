@@ -32,15 +32,21 @@
       if (m) return m[1];
     }
 
-    const innerMatch = card.querySelector("[data-asin], [id*='B0'], a[href*='asin=']");
-    if (innerMatch) {
-      const candidate =
-        innerMatch.getAttribute("data-asin") ||
-        innerMatch.getAttribute("id") ||
-        innerMatch.getAttribute("href") ||
-        "";
-      const m = candidate.match(S.library.asinPattern);
-      if (m) return m[1];
+    const innerCandidates =
+      typeof card.querySelectorAll === "function"
+        ? Array.from(card.querySelectorAll("[data-asin], a[href*='asin='], [id]"))
+        : [card.querySelector("[data-asin], [id*='B'], a[href*='asin=']")].filter(Boolean);
+
+    for (const innerMatch of innerCandidates) {
+      for (const candidate of [
+        innerMatch.getAttribute?.("data-asin"),
+        innerMatch.getAttribute?.("href"),
+        innerMatch.getAttribute?.("id"),
+      ]) {
+        if (!candidate) continue;
+        const m = candidate.match(S.library.asinPattern);
+        if (m) return m[1];
+      }
     }
     return "";
   }

@@ -30,9 +30,166 @@
     return S.authIndicators.some((sel) => Boolean(doc.querySelector(sel)));
   }
 
+  const ASIN_PATTERN = S?.library?.asinPattern || /\b(B[0-9][0-9A-Z]{8}|[0-9]{9}[0-9X])\b/;
+  const INLINE_EVENT_ATTR_RE = /^on[a-z]+$/i;
+  const RAW_TEXT_TAGS = new Set(["script", "style"]);
+
+  function isAsciiWhitespace(ch) {
+    return ch === " " || ch === "\t" || ch === "\n" || ch === "\r" || ch === "\f";
+  }
+
+  function isTagNameChar(ch) {
+    const code = ch.charCodeAt(0);
+    return (
+      (code >= 65 && code <= 90) ||
+      (code >= 97 && code <= 122) ||
+      (code >= 48 && code <= 57) ||
+      ch === "-" ||
+      ch === ":" ||
+      ch === "_"
+    );
+  }
+
+  function isAsciiAlpha(ch) {
+    const code = ch.charCodeAt(0);
+    return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+  }
+
+  function stripInlineEventHandlers(html) {
+    if (typeof html !== "string" || !html) return "";
+    const len = html.length;
+    const lowerHtml = html.toLowerCase();
+    const chunks = [];
+    let i = 0;
+
+    while (i < len) {
+      const lt = html.indexOf("<", i);
+      if (lt === -1) {
+        chunks.push(html.slice(i));
+        break;
+      }
+      if (lt > i) chunks.push(html.slice(i, lt));
+      if (html.startsWith("<!--", lt)) {
+        const endComment = html.indexOf("-->", lt + 4);
+        const end = endComment === -1 ? len : endComment + 3;
+        chunks.push(html.slice(lt, end));
+        i = end;
+        continue;
+      }
+      const nextChar = html[lt + 1] || "";
+      if (nextChar === "/" || nextChar === "!" || nextChar === "?") {
+        const gt = html.indexOf(">", lt + 2);
+        const end = gt === -1 ? len : gt + 1;
+        chunks.push(html.slice(lt, end));
+        i = end;
+        continue;
+      }
+      if (!isAsciiAlpha(nextChar)) {
+        chunks.push("<");
+        i = lt + 1;
+        continue;
+      }
+
+      let cursor = lt + 1;
+      while (cursor < len && isTagNameChar(html[cursor])) cursor += 1;
+      const tagName = html.slice(lt + 1, cursor);
+      const lowerTag = tagName.toLowerCase();
+      const tagParts = ["<", tagName];
+      let closedProperly = false;
+      let selfClosing = false;
+
+      while (cursor < len) {
+        const wsStart = cursor;
+        while (cursor < len && isAsciiWhitespace(html[cursor])) cursor += 1;
+        if (cursor >= len) break;
+
+        if (html[cursor] === ">") {
+          if (cursor > wsStart) tagParts.push(html.slice(wsStart, cursor));
+          tagParts.push(">");
+          cursor += 1;
+          closedProperly = true;
+          break;
+        }
+        if (html[cursor] === "/" && html[cursor + 1] === ">") {
+          if (cursor > wsStart) tagParts.push(html.slice(wsStart, cursor));
+          tagParts.push("/>");
+          cursor += 2;
+          closedProperly = true;
+          selfClosing = true;
+          break;
+        }
+        if (html[cursor] === "/") {
+          cursor += 1;
+          continue;
+        }
+
+        const attrStart = cursor;
+        while (
+          cursor < len &&
+          !isAsciiWhitespace(html[cursor]) &&
+          html[cursor] !== "=" &&
+          html[cursor] !== ">" &&
+          !(html[cursor] === "/" && html[cursor + 1] === ">")
+        ) {
+          cursor += 1;
+        }
+        const attrName = html.slice(attrStart, cursor);
+        let scanAfterName = cursor;
+        while (scanAfterName < len && isAsciiWhitespace(html[scanAfterName])) scanAfterName += 1;
+        if (scanAfterName < len && html[scanAfterName] === "=") {
+          cursor = scanAfterName + 1;
+          while (cursor < len && isAsciiWhitespace(html[cursor])) cursor += 1;
+          if (cursor < len && (html[cursor] === '"' || html[cursor] === "'")) {
+            const quote = html[cursor];
+            const closeQuote = html.indexOf(quote, cursor + 1);
+            cursor = closeQuote === -1 ? len : closeQuote + 1;
+          } else {
+            while (cursor < len && !isAsciiWhitespace(html[cursor]) && html[cursor] !== ">") {
+              cursor += 1;
+            }
+          }
+        }
+        if (!INLINE_EVENT_ATTR_RE.test(attrName)) {
+          tagParts.push(attrStart > wsStart ? html.slice(wsStart, attrStart) : " ");
+          tagParts.push(html.slice(attrStart, cursor));
+        }
+      }
+
+      chunks.push(tagParts.join(""));
+      i = cursor;
+
+      if (closedProperly && !selfClosing && RAW_TEXT_TAGS.has(lowerTag)) {
+        const closeMarker = `</${lowerTag}`;
+        let searchFrom = i;
+        let matchedEnd = -1;
+        while (searchFrom < len) {
+          const relIdx = lowerHtml.indexOf(closeMarker, searchFrom);
+          if (relIdx === -1) break;
+          const afterNamePos = relIdx + closeMarker.length;
+          const afterCh = lowerHtml[afterNamePos] || "";
+          if (afterCh === ">" || isAsciiWhitespace(afterCh) || afterCh === "/") {
+            const gtPos = html.indexOf(">", afterNamePos);
+            matchedEnd = gtPos === -1 ? len : gtPos + 1;
+            break;
+          }
+          searchFrom = afterNamePos;
+        }
+        if (matchedEnd === -1) {
+          chunks.push(html.slice(i));
+          i = len;
+        } else {
+          chunks.push(html.slice(i, matchedEnd));
+          i = matchedEnd;
+        }
+      }
+    }
+
+    return chunks.join("");
+  }
+
   function extractAsinFromBookNode(el) {
     const direct = el.getAttribute("data-asin") || el.id || "";
-    const match = direct.match(/\b(B0[0-9A-Z]{8}|[0-9]{9}[0-9X])\b/);
+    const match = direct.match(ASIN_PATTERN);
     if (match) return match[1];
     const hidden = el.querySelector("input[name='asin'], input[id*='asin']");
     if (hidden?.value) return hidden.value.trim();
@@ -182,7 +339,7 @@
       }
 
       const html = await res.text();
-      const doc = parser.parseFromString(html, "text/html");
+      const doc = parser.parseFromString(stripInlineEventHandlers(html), "text/html");
       if (isSignInDocument(doc, res.url)) {
         throw new Error("AUTH_REQUIRED");
       }

@@ -76,6 +76,24 @@ function syncTopbarHeightVar() {
   }
 }
 
+function debounce(fn, delayMs = 150) {
+  let timerId = null;
+  const debounced = (...args) => {
+    if (timerId !== null) clearTimeout(timerId);
+    timerId = setTimeout(() => {
+      timerId = null;
+      fn(...args);
+    }, delayMs);
+  };
+  debounced.cancel = () => {
+    if (timerId !== null) {
+      clearTimeout(timerId);
+      timerId = null;
+    }
+  };
+  return debounced;
+}
+
 const state = {
   books: {},
   highlights: {},
@@ -3447,9 +3465,15 @@ function bindEvents() {
     renderShelfView();
   });
 
+  const debouncedRenderShelf = debounce(() => renderShelfView(), 150);
   els.shelfSearchInput.addEventListener("input", () => {
     state.shelfSearch = els.shelfSearchInput.value;
-    renderShelfView();
+    if (!state.shelfSearch) {
+      debouncedRenderShelf.cancel();
+      renderShelfView();
+      return;
+    }
+    debouncedRenderShelf();
   });
 
   els.shelfSortSelect.addEventListener("change", () => {
@@ -3543,9 +3567,15 @@ function bindEvents() {
     renderShelfView();
   });
 
+  const debouncedRenderHighlights = debounce(() => renderHighlightsView(), 150);
   els.highlightSearchInput.addEventListener("input", () => {
     state.highlightSearch = els.highlightSearchInput.value;
-    renderHighlightsView();
+    if (!state.highlightSearch) {
+      debouncedRenderHighlights.cancel();
+      renderHighlightsView();
+      return;
+    }
+    debouncedRenderHighlights();
   });
 
   els.highlightBookSelect.addEventListener("change", () => {
