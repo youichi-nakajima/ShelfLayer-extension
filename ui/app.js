@@ -439,6 +439,16 @@ function formatDateTime(ts) {
   });
 }
 
+function formatLocalTimestampForFilename(date = new Date()) {
+  const pad2 = (n) => String(n).padStart(2, "0");
+  const yyyy = date.getFullYear();
+  const mm = pad2(date.getMonth() + 1);
+  const dd = pad2(date.getDate());
+  const hh = pad2(date.getHours());
+  const min = pad2(date.getMinutes());
+  return `${yyyy}-${mm}-${dd}_${hh}${min}`;
+}
+
 function bookMatchesTagFilter(asin) {
   const tags = state.userMeta[asin]?.tags || [];
   if (state.untaggedOnly) {
@@ -3605,7 +3615,7 @@ function bindEvents() {
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = `shelflayer-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    a.download = `shelflayer-backup-${formatLocalTimestampForFilename(new Date())}.json`;
     a.click();
     URL.revokeObjectURL(url);
     showToast("バックアップ JSON を書き出しました");
