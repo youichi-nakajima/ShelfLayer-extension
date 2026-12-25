@@ -73,6 +73,10 @@
 
   function mergeBookIntoMap(bookMap, book) {
     if (!book?.asin) return 0;
+    const originType =
+      typeof book.originType === "string" && book.originType.trim()
+        ? book.originType.trim().toUpperCase()
+        : null;
     const existing = bookMap.get(book.asin);
     if (!existing) {
       bookMap.set(book.asin, {
@@ -80,6 +84,7 @@
         title: book.title || book.asin,
         authors: Array.isArray(book.authors) ? book.authors : [],
         coverUrl: book.coverUrl || "",
+        ...(originType ? { originType } : {}),
       });
       return 1;
     }
@@ -91,6 +96,9 @@
     }
     if (!existing.coverUrl && book.coverUrl) {
       existing.coverUrl = book.coverUrl;
+    }
+    if (originType && (!existing.originType || (existing.originType !== "PURCHASE" && originType === "PURCHASE"))) {
+      existing.originType = originType;
     }
     return 0;
   }
@@ -132,7 +140,17 @@
     const title = String(item?.title || "").trim() || asin;
     const authors = normalizeApiAuthors(item?.authors);
     const coverUrl = String(item?.productUrl || item?.coverUrl || "").trim();
-    return { asin, title, authors, coverUrl };
+    const originType =
+      typeof item?.originType === "string" && item.originType.trim()
+        ? item.originType.trim().toUpperCase()
+        : null;
+    return {
+      asin,
+      title,
+      authors,
+      coverUrl,
+      ...(originType ? { originType } : {}),
+    };
   }
 
   function sendProgress(payload) {

@@ -1,4 +1,9 @@
-import { syncLibraryDirectly, syncNotebookDirectly } from "../lib/direct-sync.js";
+import {
+  syncBorrowedBooksDirectly,
+  syncLibraryDirectly,
+  syncNotebookDirectly,
+} from "../lib/direct-sync.js";
+import { OWNERSHIP_LABELS, getBookOwnershipCategory } from "../lib/ownership.js";
 import { buildKindleReaderUrl } from "../lib/kindle-links.js";
 import {
   AUTHOR_TAG_PREFIX,
@@ -43,6 +48,7 @@ import {
   loadAllState,
   mergeSyncedBooks,
   mergeSyncedHighlights,
+  reconcileBorrowedBooks,
   syncAuthorTagsForAllBooks,
   updateBookMeta,
 } from "../lib/storage.js";
@@ -107,6 +113,7 @@ const state = {
   untaggedOnly: false,
   readingStatusFilter: "all",
   ratingFilter: "all",
+  ownershipFilter: "all",
   onlySeries: false,
   onlyWithHighlights: false,
 
@@ -180,6 +187,12 @@ const els = {
   rating1Count: document.getElementById("rating1Count"),
   ratingUnratedCount: document.getElementById("ratingUnratedCount"),
   shelfOptionsSection: document.getElementById("shelfOptionsSection"),
+  ownershipFilterList: document.getElementById("ownershipFilterList"),
+  ownershipAllCount: document.getElementById("ownershipAllCount"),
+  ownershipPurchaseCount: document.getElementById("ownershipPurchaseCount"),
+  ownershipPrimeCount: document.getElementById("ownershipPrimeCount"),
+  ownershipKindlePlusCount: document.getElementById("ownershipKindlePlusCount"),
+  ownershipReturnedCount: document.getElementById("ownershipReturnedCount"),
   onlySeriesCheck: document.getElementById("onlySeriesCheck"),
   onlyWithHighlightsCheck: document.getElementById("onlyWithHighlightsCheck"),
 
@@ -214,6 +227,7 @@ const els = {
   bookDetailAuthors: document.getElementById("bookDetailAuthors"),
   bookDetailSeriesText: document.getElementById("bookDetailSeriesText"),
   bookDetailVolumeBadge: document.getElementById("bookDetailVolumeBadge"),
+  bookDetailOwnershipBadge: document.getElementById("bookDetailOwnershipBadge"),
   bookDetailEditMetaBtn: document.getElementById("bookDetailEditMetaBtn"),
   bookDetailStatusRatingRow: document.getElementById("bookDetailStatusRatingRow"),
   bookDetailTagsRow: document.getElementById("bookDetailTagsRow"),
@@ -577,12 +591,63 @@ function renderRatingFilter() {
   }
 }
 
+function bookMatchesOwnershipFilter(book) {
+  if (state.ownershipFilter === "all") return true;
+  return getBookOwnershipCategory(book) === state.ownershipFilter;
+}
+
+function getOwnershipBadgeClass(category) {
+  if (category === "kindle_unlimited") return "kindle-plus";
+  if (category === "prime") return "prime";
+  if (category === "returned") return "returned";
+  if (category === "purchase") return "purchase";
+  return "";
+}
+
+function createOwnershipBadgeElement(book, { includePurchase = false } = {}) {
+  const category = getBookOwnershipCategory(book);
+  if (!category) return null;
+  if (!includePurchase && category === "purchase") return null;
+
+  const badge = document.createElement("span");
+  badge.className = `ownership-badge ${getOwnershipBadgeClass(category)}`;
+  badge.textContent = OWNERSHIP_LABELS[category];
+  return badge;
+}
+
+function renderOwnershipFilter() {
+  const allBooks = getAllBooksArray();
+  let purchaseCount = 0;
+  let primeCount = 0;
+  let kindlePlusCount = 0;
+  let returnedCount = 0;
+
+  for (const book of allBooks) {
+    const category = getBookOwnershipCategory(book);
+    if (category === "purchase") purchaseCount += 1;
+    else if (category === "prime") primeCount += 1;
+    else if (category === "kindle_unlimited") kindlePlusCount += 1;
+    else if (category === "returned") returnedCount += 1;
+  }
+
+  els.ownershipAllCount.textContent = String(allBooks.length);
+  els.ownershipPurchaseCount.textContent = String(purchaseCount);
+  els.ownershipPrimeCount.textContent = String(primeCount);
+  els.ownershipKindlePlusCount.textContent = String(kindlePlusCount);
+  els.ownershipReturnedCount.textContent = String(returnedCount);
+
+  for (const btn of els.ownershipFilterList.querySelectorAll(".status-filter-btn[data-ownership]")) {
+    btn.classList.toggle("active", btn.dataset.ownership === state.ownershipFilter);
+  }
+}
+
 function renderAll() {
   renderHeaderStats();
   renderSidebarSeriesTree();
   renderSidebarTags();
   renderReadingStatusFilter();
   renderRatingFilter();
+  renderOwnershipFilter();
   renderViewToggle();
   if (state.activeView === "shelf") {
     renderShelfView();
@@ -1189,6 +1254,16 @@ function renderBookDetailDialog() {
     els.bookDetailVolumeBadge.classList.add("hidden");
   }
 
+  const ownershipCategory = getBookOwnershipCategory(book);
+  if (ownershipCategory) {
+    els.bookDetailOwnershipBadge.textContent = OWNERSHIP_LABELS[ownershipCategory];
+    els.bookDetailOwnershipBadge.className = `ownership-badge ${getOwnershipBadgeClass(ownershipCategory)}`;
+    els.bookDetailOwnershipBadge.classList.remove("hidden");
+  } else {
+    els.bookDetailOwnershipBadge.textContent = "";
+    els.bookDetailOwnershipBadge.classList.add("hidden");
+  }
+
   const currentStatus = normalizeReadingStatus(meta.readingStatus);
   const currentRating = normalizeRating(meta.rating);
   els.bookDetailStatusRatingRow.replaceChildren(
@@ -1284,8 +1359,9 @@ function createBookCard(book) {
   const highlightList = state.highlights[book.asin] || [];
   const displayTitle = getEffectiveTitle(book, meta);
 
+  const ownershipCategory = getBookOwnershipCategory(book);
   const card = document.createElement("article");
-  card.className = `book-card${state.selectedAsins.has(book.asin) ? " selected" : ""}`;
+  card.className = `book-card${state.selectedAsins.has(book.asin) ? " selected" : ""}${ownershipCategory === "returned" ? " is-returned" : ""}`;
   card.title = "ダブルクリックで Kindle Cloud Reader (Web) で開く";
   card.addEventListener("dblclick", (e) => {
     if (e.target.closest("button, input, select, a, .tag-chip")) return;
@@ -1334,6 +1410,11 @@ function createBookCard(book) {
       volBadge.title = "手動設定の巻数";
     }
     topRow.appendChild(volBadge);
+  }
+
+  const ownershipBadge = createOwnershipBadgeElement(book);
+  if (ownershipBadge) {
+    topRow.appendChild(ownershipBadge);
   }
 
   const authorsEl = document.createElement("div");
@@ -1669,8 +1750,9 @@ function createBookCoverTile(book, { showInlineControls = false } = {}) {
   const meta = state.userMeta[book.asin] || { tags: [], customSeries: null };
   const displayTitle = getEffectiveTitle(book, meta);
 
+  const ownershipCategory = getBookOwnershipCategory(book);
   const tile = document.createElement("article");
-  tile.className = `cover-tile${state.selectedAsins.has(book.asin) ? " selected" : ""}`;
+  tile.className = `cover-tile${state.selectedAsins.has(book.asin) ? " selected" : ""}${ownershipCategory === "returned" ? " is-returned" : ""}`;
   tile.title = `${displayTitle}\n（クリックで詳細・メモ / ダブルクリックで Kindle Web で開く）`;
   let clickTimer = null;
   tile.addEventListener("click", (e) => {
@@ -1730,24 +1812,37 @@ function createBookCoverTile(book, { showInlineControls = false } = {}) {
   const currentStatus = normalizeReadingStatus(meta.readingStatus);
   const currentRating = normalizeRating(meta.rating);
   const hasMemo = Boolean(meta.memo);
+  const showOwnershipPill =
+    ownershipCategory === "prime" ||
+    ownershipCategory === "kindle_unlimited" ||
+    ownershipCategory === "returned";
 
-  if (!showInlineControls && (currentStatus !== null || currentRating !== null || hasMemo)) {
+  if (
+    showOwnershipPill ||
+    (!showInlineControls && (currentStatus !== null || currentRating !== null || hasMemo))
+  ) {
     const bottomBadges = document.createElement("div");
     bottomBadges.className = "cover-bottom-badges";
-    if (currentStatus !== null) {
+    if (showOwnershipPill) {
+      const ownershipPill = document.createElement("span");
+      ownershipPill.className = `cover-ownership-pill ${getOwnershipBadgeClass(ownershipCategory)}`;
+      ownershipPill.textContent = OWNERSHIP_LABELS[ownershipCategory];
+      bottomBadges.appendChild(ownershipPill);
+    }
+    if (!showInlineControls && currentStatus !== null) {
       const statusPill = document.createElement("span");
       statusPill.className = `cover-status-pill ${currentStatus}`;
       statusPill.textContent = READING_STATUS_LABELS[currentStatus];
       bottomBadges.appendChild(statusPill);
     }
-    if (hasMemo) {
+    if (!showInlineControls && hasMemo) {
       const memoPill = document.createElement("span");
       memoPill.className = "cover-memo-pill";
       memoPill.textContent = "メモ";
       memoPill.title = meta.memo;
       bottomBadges.appendChild(memoPill);
     }
-    if (currentRating !== null) {
+    if (!showInlineControls && currentRating !== null) {
       const ratingPill = document.createElement("span");
       ratingPill.className = "cover-rating-pill";
       ratingPill.textContent = `★${currentRating}`;
@@ -2476,6 +2571,7 @@ function renderShelfView() {
     if (!bookMatchesTagFilter(book.asin)) return false;
     if (!bookMatchesReadingStatus(book)) return false;
     if (!bookMatchesRatingFilter(book)) return false;
+    if (!bookMatchesOwnershipFilter(book)) return false;
     if (state.onlyWithHighlights && !(state.highlights[book.asin]?.length > 0)) {
       return false;
     }
@@ -3159,11 +3255,34 @@ async function finalizeSyncResult({
   books = [],
   highlightsByAsin = null,
   stats = {},
+  borrowedResult = null,
 }) {
   try {
-    const merged = await mergeSyncedBooks(books, source);
+    const incomingMap = new Map();
+    for (const b of books || []) {
+      if (b?.asin) incomingMap.set(b.asin, b);
+    }
+    for (const b of borrowedResult?.books || []) {
+      if (!b?.asin) continue;
+      const prev = incomingMap.get(b.asin);
+      if (!prev) {
+        incomingMap.set(b.asin, b);
+      } else {
+        incomingMap.set(b.asin, {
+          ...prev,
+          originType: prev.originType || b.originType,
+        });
+      }
+    }
+
+    const merged = await mergeSyncedBooks(Array.from(incomingMap.values()), source);
     if (highlightsByAsin) {
       await mergeSyncedHighlights(highlightsByAsin);
+    }
+
+    let reconcileResult = null;
+    if (source === "library" && borrowedResult?.checkedOrigins?.length > 0) {
+      reconcileResult = await reconcileBorrowedBooks(borrowedResult);
     }
 
     const resolutionTargets = (merged.addedAsins || [])
@@ -3196,6 +3315,9 @@ async function finalizeSyncResult({
           : `蔵書同期（差分）完了（新着なし / ${stats.checkedBooks ?? 0} 冊を確認）`;
     } else {
       summary = `蔵書同期（全件）完了（${stats.totalBooks ?? 0} 冊${stats.method === "api" ? "・高速取得" : ""}）`;
+    }
+    if (reconcileResult?.returnedCount > 0) {
+      summary += ` / 返却検出 ${reconcileResult.returnedCount} 冊`;
     }
     if (resolveResult?.resolvedCount > 0) {
       summary += ` / 日本語補完 ${resolveResult.resolvedCount} 冊`;
@@ -3312,10 +3434,38 @@ async function startSync(source, { forceFullSync = false } = {}) {
       });
     }
 
+    let borrowedResult = null;
+    if (source === "library" && !controller.signal.aborted) {
+      try {
+        borrowedResult = await syncBorrowedBooksDirectly({
+          signal: controller.signal,
+          onProgress: (prog) => {
+            if (!state.syncing) return;
+            setSyncUiState(true, {
+              source: "library",
+              mode: libraryMode,
+              message: prog.title || "貸出状況を確認中...",
+              current: prog.current || 0,
+              total: prog.total ?? null,
+            });
+          },
+        });
+      } catch (borrowedErr) {
+        if (
+          borrowedErr?.message === "SYNC_CANCELLED" ||
+          borrowedErr?.message === "AUTH_REQUIRED" ||
+          controller.signal.aborted
+        ) {
+          throw borrowedErr;
+        }
+        console.warn("[ShelfLayer] 貸出状況の確認をスキップします:", borrowedErr);
+      }
+    }
+
     if (state.syncAbortController === controller) {
       state.syncAbortController = null;
     }
-    await finalizeSyncResult({ source, ...result });
+    await finalizeSyncResult({ source, ...result, borrowedResult });
   } catch (err) {
     if (state.syncAbortController === controller) {
       state.syncAbortController = null;
@@ -3462,6 +3612,20 @@ function bindEvents() {
     const nextRating = btn.dataset.rating || "all";
     state.ratingFilter = state.ratingFilter === nextRating ? "all" : nextRating;
     renderRatingFilter();
+    renderShelfView();
+  });
+
+  els.ownershipFilterList.addEventListener("click", (e) => {
+    const btn = e.target.closest(".status-filter-btn[data-ownership]");
+    if (!btn) return;
+    const nextOwnership = btn.dataset.ownership || "all";
+    if (nextOwnership !== "all" && state.ownershipFilter === nextOwnership) {
+      state.ownershipFilter = "all";
+    } else {
+      state.ownershipFilter = nextOwnership;
+    }
+    resetGridDrilldown();
+    renderOwnershipFilter();
     renderShelfView();
   });
 
@@ -3653,6 +3817,7 @@ function bindEvents() {
     state.untaggedOnly = false;
     state.readingStatusFilter = "all";
     state.ratingFilter = "all";
+    state.ownershipFilter = "all";
     resetGridDrilldown();
     state.currentGridBasePath = "";
     await closeBookDetailDialog({ skipSave: true });

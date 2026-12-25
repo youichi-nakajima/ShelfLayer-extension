@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   isAuthRedirectResponse,
   isSignInDocument,
+  syncBorrowedBooksDirectly,
   syncLibraryDirectly,
   syncNotebookDirectly,
 } from "../lib/direct-sync.js";
@@ -537,5 +538,79 @@ describe("syncNotebookDirectly", () => {
 
     assert.equal(res.books.length, 1);
     assert.equal(res.books[0].asin, "B1ABCD2345");
+  });
+});
+
+describe("syncBorrowedBooksDirectly", () => {
+  it("preserves originType in syncLibraryDirectly and treats empty KINDLE_UNLIMITED as checked", async () => {
+    const libRes = await syncLibraryDirectly({
+      fetchImpl: async () =>
+        createJsonResponse({
+          itemsList: [
+            {
+              asin: "B000000050",
+              title: "購入本",
+              originType: "purchase",
+            },
+            {
+              asin: "B000000051",
+              title: "プライム本",
+              originType: "PRIME",
+            },
+          ],
+        }),
+      sleepImpl: async () => {},
+    });
+    assert.equal(libRes.books[0].originType, "PURCHASE");
+    assert.equal(libRes.books[1].originType, "PRIME");
+
+    const borrowedCalls = [];
+    const borrowedRes = await syncBorrowedBooksDirectly({
+      fetchImpl: async (url) => {
+        borrowedCalls.push(url);
+        if (url.includes("originType=KINDLE_UNLIMITED")) {
+          return createJsonResponse({ itemsList: [] });
+        }
+        return createJsonResponse({
+          itemsList: [
+            { asin: "B000000051", title: "プライム本1", originType: "PRIME" },
+            { asin: "B000000052", title: "プライム本2" },
+          ],
+        });
+      },
+      sleepImpl: async () => {},
+    });
+
+    assert.equal(borrowedCalls.length, 2);
+    assert.deepEqual(borrowedRes.checkedOrigins, ["KINDLE_UNLIMITED", "PRIME"]);
+    assert.deepEqual(borrowedRes.activeAsinsByOrigin.KINDLE_UNLIMITED, []);
+    assert.deepEqual(borrowedRes.activeAsinsByOrigin.PRIME, ["B000000051", "B000000052"]);
+    assert.equal(borrowedRes.books.length, 2);
+    assert.equal(borrowedRes.books[1].originType, "PRIME");
+  });
+
+  it("skips failed originTypes from checkedOrigins and throws AUTH_REQUIRED on 401", async () => {
+    const partialRes = await syncBorrowedBooksDirectly({
+      fetchImpl: async (url) => {
+        if (url.includes("originType=KINDLE_UNLIMITED")) {
+          return createJsonResponse({}, { status: 500 });
+        }
+        return createJsonResponse({
+          itemsList: [{ asin: "B000000060", title: "プライム本", originType: "PRIME" }],
+        });
+      },
+      sleepImpl: async () => {},
+    });
+    assert.deepEqual(partialRes.checkedOrigins, ["PRIME"]);
+    assert.equal(partialRes.activeAsinsByOrigin.KINDLE_UNLIMITED, undefined);
+
+    await assert.rejects(
+      () =>
+        syncBorrowedBooksDirectly({
+          fetchImpl: async () => createJsonResponse({}, { status: 401 }),
+          sleepImpl: async () => {},
+        }),
+      { message: "AUTH_REQUIRED" }
+    );
   });
 });

@@ -142,6 +142,28 @@
 
       <div class="sidebar-section" id="shelfOptionsSection">
         <h2>表示オプション</h2>
+        <div class="status-filter-list ownership-filter-list" id="ownershipFilterList" role="group" aria-label="所有形態フィルタ">
+          <button type="button" class="status-filter-btn active" data-ownership="all">
+            <span>すべて</span>
+            <span class="count-pill" id="ownershipAllCount">0</span>
+          </button>
+          <button type="button" class="status-filter-btn" data-ownership="purchase">
+            <span>購入済み</span>
+            <span class="count-pill" id="ownershipPurchaseCount">0</span>
+          </button>
+          <button type="button" class="status-filter-btn" data-ownership="prime">
+            <span>Prime</span>
+            <span class="count-pill" id="ownershipPrimeCount">0</span>
+          </button>
+          <button type="button" class="status-filter-btn" data-ownership="kindle_unlimited">
+            <span>Kindle+</span>
+            <span class="count-pill" id="ownershipKindlePlusCount">0</span>
+          </button>
+          <button type="button" class="status-filter-btn" data-ownership="returned">
+            <span>返却済み</span>
+            <span class="count-pill" id="ownershipReturnedCount">0</span>
+          </button>
+        </div>
         <label class="checkbox-row">
           <input type="checkbox" id="onlySeriesCheck" />
           <span>シリーズのみ表示</span>
@@ -254,6 +276,7 @@
             <div class="book-detail-series-row">
               <span class="book-detail-series-text" id="bookDetailSeriesText"></span>
               <span class="volume-badge hidden" id="bookDetailVolumeBadge"></span>
+              <span class="ownership-badge hidden" id="bookDetailOwnershipBadge"></span>
               <button type="button" class="btn btn-small btn-ghost" id="bookDetailEditMetaBtn">
                 タイトル・シリーズ編集
               </button>

@@ -2,6 +2,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { createStorage } from "../lib/storage.js";
 import { needsJapaneseTitleResolution } from "../lib/title-resolver.js";
+import { getBookOwnershipCategory } from "../lib/ownership.js";
 import {
   getNextReadingStatus,
   normalizeRating,
@@ -722,5 +723,70 @@ describe("storage", () => {
     assert.equal(state.highlights.BAD_HL, undefined);
     assert.equal(state.highlights.B950000003.length, 1);
     assert.deepEqual(state.syncLog, { lastLibrarySyncAt: 12345, lastNotebookSyncAt: null });
+  });
+
+  it("tracks originType, reconciles returned Kindle+/Prime books, restores on re-borrow, and preserves in backups", async () => {
+    const storage = createStorage(createMockStorageArea());
+
+    await storage.mergeSyncedBooks(
+      [
+        { asin: "B960000001", title: "購入本", originType: "PURCHASE" },
+        { asin: "B960000002", title: "Kindle+本", originType: "KINDLE_UNLIMITED" },
+        { asin: "B960000003", title: "Prime本1", originType: "PRIME" },
+        { asin: "B960000004", title: "Prime本2", originType: "PRIME" },
+      ],
+      "library"
+    );
+
+    let state = await storage.loadAllState();
+    assert.equal(getBookOwnershipCategory(state.books.B960000001), "purchase");
+    assert.equal(getBookOwnershipCategory(state.books.B960000002), "kindle_unlimited");
+    assert.equal(getBookOwnershipCategory(state.books.B960000003), "prime");
+    assert.equal(getBookOwnershipCategory({ asin: "N1", sources: { notebook: true } }), null);
+    assert.equal(getBookOwnershipCategory({ asin: "L1", sources: { library: true } }), "purchase");
+
+    // KINDLE_UNLIMITED が 0 件（最後の1冊返却）、PRIME は B960000003 のみ残存
+    const rec1 = await storage.reconcileBorrowedBooks({
+      activeAsinsByOrigin: { KINDLE_UNLIMITED: [], PRIME: ["B960000003"] },
+      checkedOrigins: ["KINDLE_UNLIMITED", "PRIME"],
+    });
+    assert.equal(rec1.returnedCount, 2);
+    assert.equal(rec1.restoredCount, 0);
+
+    state = await storage.loadAllState();
+    assert.equal(getBookOwnershipCategory(state.books.B960000001), "purchase");
+    assert.equal(getBookOwnershipCategory(state.books.B960000002), "returned");
+    assert.equal(getBookOwnershipCategory(state.books.B960000003), "prime");
+    assert.equal(getBookOwnershipCategory(state.books.B960000004), "returned");
+
+    // バックアップ復元 (restore_all) でも originType / returned が維持されること
+    const backup = await storage.exportBackup({ includeLibraryData: true });
+    await storage.clearAllData();
+    await storage.importBackup(backup, { mode: "restore_all" });
+    state = await storage.loadAllState();
+    assert.equal(state.books.B960000002.originType, "KINDLE_UNLIMITED");
+    assert.equal(state.books.B960000002.returned, true);
+    assert.equal(getBookOwnershipCategory(state.books.B960000004), "returned");
+
+    // 返却済みの Prime 本を購入したら PURCHASE に更新され returned が解除されること
+    await storage.mergeSyncedBooks(
+      [{ asin: "B960000004", title: "Prime本2", originType: "PURCHASE" }],
+      "library"
+    );
+    state = await storage.loadAllState();
+    assert.equal(getBookOwnershipCategory(state.books.B960000004), "purchase");
+    assert.equal(state.books.B960000004.returned, undefined);
+
+    // 借り直しが reconcileBorrowedBooks で戻った場合も returned が解除されること
+    const rec2 = await storage.reconcileBorrowedBooks({
+      activeAsinsByOrigin: { KINDLE_UNLIMITED: ["B960000002"] },
+      checkedOrigins: ["KINDLE_UNLIMITED"],
+    });
+    assert.equal(rec2.restoredCount, 1);
+    state = await storage.loadAllState();
+    assert.equal(getBookOwnershipCategory(state.books.B960000002), "kindle_unlimited");
+    assert.equal(state.books.B960000002.returned, undefined);
+    // checkedOrigins に含まれない PRIME は影響を受けないこと
+    assert.equal(getBookOwnershipCategory(state.books.B960000003), "prime");
   });
 });
