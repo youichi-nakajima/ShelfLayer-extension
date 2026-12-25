@@ -123,3 +123,9 @@ node --test tests/hierarchy.test.mjs tests/series.test.mjs tests/storage.test.mj
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts/generate-icons.ps1
 ```
+
+---
+
+## ライセンス
+
+[MIT License](LICENSE)（Copyright (c) 2026 youichi-nakajima）
