@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "ShelfLayer - Kindle Shelf, Tags & Highlights",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "description": "Kindle のシリーズまとめ・タグ管理・ハイライト一覧を1つでこなす専用タブ拡張機能",
   "permissions": [
     "storage",
